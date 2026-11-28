@@ -51,10 +51,8 @@ namespace {
             (*this)["RY"] = Dragon;
         }
         PieceType value(const std::string& str) const {
-            return this->find(str)->second;
-        }
-        bool isLegalString(const std::string& str) const {
-            return (this->find(str) != this->end());
+            const auto it = find(str);
+            return it == end() ? Occupied : it->second;
         }
     };
     const StringToPieceTypeCSA g_stringToPieceTypeCSA;
@@ -112,13 +110,6 @@ Move usiToMoveDebug(const Position& pos, const std::string& moveStr) {
     }
     return Move::moveNone();
 }
-Move csaToMoveDebug(const Position& pos, const std::string& moveStr) {
-    for (MoveList<LegalAll> ml(pos); !ml.end(); ++ml) {
-        if (moveStr == ml.move().toCSA())
-            return ml.move();
-    }
-    return Move::moveNone();
-}
 #endif
 Move usiToMove(const Position& pos, const std::string& moveStr) {
     const Move move = usiToMoveBody(pos, moveStr);
@@ -126,7 +117,7 @@ Move usiToMove(const Position& pos, const std::string& moveStr) {
     return move;
 }
 
-Move csaToMoveBody(const Position& pos, const std::string& moveStr) {
+Move csaToMove(const Position& pos, const std::string& moveStr) {
     if (moveStr.size() != 6)
         return Move::moveNone();
     const File toFile = charCSAToFile(moveStr[2]);
@@ -134,10 +125,9 @@ Move csaToMoveBody(const Position& pos, const std::string& moveStr) {
     if (!isInSquare(toFile, toRank))
         return Move::moveNone();
     const Square to = makeSquare(toFile, toRank);
-    const std::string ptToString(moveStr.begin() + 4, moveStr.end());
-    if (!g_stringToPieceTypeCSA.isLegalString(ptToString))
+    const PieceType ptTo = g_stringToPieceTypeCSA.value(moveStr.substr(4));
+    if (ptTo == Occupied)
         return Move::moveNone();
-    const PieceType ptTo = g_stringToPieceTypeCSA.value(ptToString);
     Move move;
     if (moveStr[0] == '0' && moveStr[1] == '0')
         // drop
@@ -159,15 +149,5 @@ Move csaToMoveBody(const Position& pos, const std::string& moveStr) {
             return Move::moveNone();
     }
 
-    if (pos.moveIsPseudoLegal<false>(move)
-        && pos.pseudoLegalMoveIsLegal<false, false>(move, pos.pinnedBB()))
-    {
-        return move;
-    }
-    return Move::moveNone();
-}
-Move csaToMove(const Position& pos, const std::string& moveStr) {
-    const Move move = csaToMoveBody(pos, moveStr);
-    assert(move == csaToMoveDebug(pos, moveStr));
-    return move;
+    return pos.moveIsLegal(move) ? move : Move::moveNone();
 }

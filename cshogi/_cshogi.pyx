@@ -538,8 +538,7 @@ cdef class Board:
         :return: The move as an integer, or 0 if the move is invalid.
         :rtype: int
         """
-        cdef string csa_b = csa.encode('ascii')
-        cdef int move = self.__board.move_from_csa(csa_b)
+        cdef int move = self._move_from_csa(csa)
         if move != 0:
             self.__board.push(move)
         return move
@@ -701,13 +700,18 @@ cdef class Board:
         return self.__board.move_from_usi(usi_b)
 
     def move_from_csa(self, str csa):
-        """Make a move on the board using a CSA-formatted string.
+        """Convert a six-character CSA move without changing the board.
 
         :param csa: The move in CSA format.
         :type csa: str
-        :return: An integer representing the move.
+        :return: The legal move as an integer, or 0 for invalid input.
         :rtype: int
         """
+        return self._move_from_csa(csa)
+
+    cdef int _move_from_csa(self, str csa) except -1:
+        if len(csa) != 6 or not csa.isascii():
+            return 0
         cdef string csa_b = csa.encode('ascii')
         return self.__board.move_from_csa(csa_b)
 
@@ -925,6 +929,8 @@ cdef class Board:
 
     def is_legal(self, int move):
         """Checks if a move is legal.
+
+        Raises OverflowError if move is outside the range of a C int.
 
         :param move: integer representing the move.
         :type move: int

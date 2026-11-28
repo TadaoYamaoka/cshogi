@@ -115,6 +115,12 @@ namespace parser {
         }
 
     private:
+        static std::domain_error invalid_line(int line_no, const std::string& line) {
+            std::stringstream ss;
+            ss << "Invalid line " << line_no << ": " << line;
+            return std::domain_error(ss.str());
+        }
+
         void parse_csa(std::istream& is) {
             int line_no = 1;
 
@@ -211,6 +217,8 @@ namespace parser {
                         if (!pos_initialized)
                             throw std::domain_error("Board infomation is not defined before a special move");
                         Move move = csaToMove(pos, line.substr(1, 6));
+                        if (!move)
+                            throw invalid_line(line_no, line);
                         moves.push_back(move.value());
                         states->push_back(StateInfo());
                         pos.doMove(move, states->back());
@@ -256,11 +264,8 @@ namespace parser {
                 }
                 else if (line == "/")
                     throw std::domain_error("Dont support multiple matches in str");
-                else {
-                    std::stringstream ss;
-                    ss << "Invalid line " << line_no << ": " << line;
-                    throw std::domain_error(ss.str());
-                }
+                else
+                    throw invalid_line(line_no, line);
 
                 if (!pos_initialized && current_turn_str != "") {
                     pos_initialized = true;

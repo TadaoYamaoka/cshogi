@@ -491,10 +491,32 @@ template <bool Searching> bool Position::moveIsPseudoLegal(const Move move) cons
 template bool Position::moveIsPseudoLegal<true >(const Move move) const;
 template bool Position::moveIsPseudoLegal<false>(const Move move) const;
 
-// 過去(又は現在)に生成した指し手が現在の局面でも有効か判定。
-// あまり速度が要求される場面で使ってはいけない。
 bool Position::moveIsLegal(const Move move) const {
-    return MoveList<LegalAll>(*this).contains(move);
+    const Square to = move.to();
+    if (to >= SquareNum || move.from() > drop2From(Gold))
+        return false;
+
+    const PieceType pt = move.pieceTypeFromOrDropped();
+    if (move.isDrop()) {
+        if (move != makeDropMove(pt, to))
+            return false;
+    }
+    else {
+        if (pt == Occupied || move.cap() != pieceToPieceType(piece(to))
+            || (move.value() & 0xff008000u)) // Reserved bits 24-31 and 15.
+            return false;
+    }
+
+    if (move.isPromotion()) {
+        if (pt > Rook || !canPromote(turn(), move.from(), to))
+            return false;
+    }
+    else if (pt == Pawn || pt == Lance || pt == Knight) {
+        const Rank rank = makeRank(inverseIfWhite(turn(), to));
+        if (rank <= (pt == Knight ? Rank2 : Rank1))
+            return false;
+    }
+    return moveIsPseudoLegal<false>(move) && pseudoLegalMoveIsLegal<false, false>(move, pinnedBB());
 }
 
 // 局面の更新

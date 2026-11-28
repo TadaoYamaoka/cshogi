@@ -255,7 +255,7 @@ public:
         return pos.pseudoLegalMoveIsLegal<false, false>(Move(move), pinned);
     }
     bool moveIsLegal(const int move) const {
-        return moveIsPseudoLegal(move) && pseudoLegalMoveIsLegal(move);
+        return pos.moveIsLegal(Move(move));
     }
     bool is_nyugyoku(const NyugyokuRule rule = LAW_27) const { return nyugyoku(pos, rule) == NyugyokuWin; }
     NyugyokuResult nyugyoku_result(const NyugyokuRule rule) const { return nyugyoku(pos, rule); }

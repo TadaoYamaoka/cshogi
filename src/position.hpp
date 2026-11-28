@@ -420,6 +420,7 @@ public:
     bool pseudoLegalMoveIsEvasion(const Move move, const Bitboard& pinned) const;
     bool checkMoveIsEvasion(const Move move) const;
     template <bool Searching = true> bool moveIsPseudoLegal(const Move move) const;
+    // 現局面での合法性と、捕獲駒欄・予約ビットを含む指し手全体の符号化を検証する。
     bool moveIsLegal(const Move move) const;
 
     void doMove(const Move move, StateInfo& newSt);
