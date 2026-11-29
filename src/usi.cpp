@@ -62,9 +62,9 @@ Move usiToMoveBody(const Position& pos, const std::string& moveStr) {
     Move move;
     if (g_charToPieceUSI.isLegalChar(moveStr[0])) {
         // drop
-        const PieceType ptTo = pieceToPieceType(g_charToPieceUSI.value(moveStr[0]));
-        if (moveStr[1] != '*')
+        if (moveStr.size() != 4 || moveStr[1] != '*')
             return Move::moveNone();
+        const PieceType ptTo = pieceToPieceType(g_charToPieceUSI.value(moveStr[0]));
         const File toFile = charUSIToFile(moveStr[2]);
         const Rank toRank = charUSIToRank(moveStr[3]);
         if (!isInSquare(toFile, toRank))
