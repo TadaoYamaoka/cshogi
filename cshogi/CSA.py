@@ -9,6 +9,8 @@ JAPANESE_END_GAMES = {
     '%SENNICHITE': '千日手',
     '%TIME_UP': '切れ負け',
     '%ILLEGAL_MOVE': '反則負け',
+    '%+ILLEGAL_ACTION': '先手の反則負け',
+    '%-ILLEGAL_ACTION': '後手の反則負け',
     '%JISHOGI': '持将棋',
     '%KACHI': '入力宣言',
 }

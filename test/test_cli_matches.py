@@ -195,10 +195,22 @@ class SequentialMatchTests(unittest.TestCase):
                 book, pgn, csa = path / 'book', path / 'match.pgn', path / 'match.csa'
                 book.write_text(opening)
                 with patch.object(cli, 'perf_counter', side_effect=range(0, 100, 2)):
-                    Match(moves).run(ponder=False, opening=book, pgn=pgn,
-                                     csa=csa, multi_csa=True, **options)
+                    stats = Match(moves).run(ponder=False, opening=book, pgn=pgn,
+                                            csa=csa, multi_csa=True, **options)
+                if ending in ('%ILLEGAL_MOVE', '%TIME_UP', '%+ILLEGAL_ACTION'):
+                    self.assertEqual(stats['unexpected_endings'], {ending: 1})
+                else:
+                    self.assertNotIn('unexpected_endings', stats)
                 self.assertEqual(csa.read_text().splitlines()[-1], ending)
                 self.assertIn(f'[Result "{result}"]', pgn.read_text())
+
+    def test_unexpected_endings_in_reports(self):
+        for commands in (('A', 'B'), ('A', 'B', 'C')):
+            with self.subTest(commands=commands):
+                output = run_cli(Match(['win']), *commands, '--games', 2)
+                self.assertIn('まで0手で先手の反則負け', output.splitlines())
+                self.assertEqual(output.count('反則・時間切れ 反則負け=2'),
+                                 1 if len(commands) == 2 else 3)
 
 
 class ParallelMatchTests(unittest.TestCase):

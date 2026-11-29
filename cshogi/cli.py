@@ -4,7 +4,7 @@ import os
 import random
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
@@ -263,6 +263,12 @@ class GameResult:
     csa_code: str
     message: str
     moves: tuple[int, ...]
+
+    @property
+    def unexpected_ending(self):
+        if self.csa_code not in ('%TORYO', '%KACHI', '%SENNICHITE', '%JISHOGI'):
+            return self.csa_code
+        return None
 
 
 def _close_on_exit(stack, resource):
@@ -561,10 +567,13 @@ class MatchStats:
     def __init__(self, ids=(0, 1)):
         self.ids = ids
         self.names = {}
+        self.unexpected_endings = Counter()
         # Per engine and color, store wins, losses, draws in display order.
         self.counts = {i: [[0, 0, 0], [0, 0, 0]] for i in ids}
 
-    def add(self, spec, names, winner):
+    def add(self, spec, names, winner, unexpected_ending):
+        if unexpected_ending is not None:
+            self.unexpected_endings[unexpected_ending] += 1
         for color, engine_id in enumerate((spec.black_id, spec.white_id)):
             self.names[engine_id] = names[color]
             outcome = 2 if winner is None else int(winner != color)
@@ -576,10 +585,19 @@ class MatchStats:
         wins = black[0] + white[0]
         losses = black[1] + white[1]
         draws = black[2] + white[2]
-        return dict(engine1_name=self.names.get(a), engine2_name=self.names.get(b),
-                    engine1_won=wins, engine2_won=losses,
-                    black_won=black[0] + white[1], white_won=white[0] + black[1],
-                    draw=draws, total=wins + losses + draws)
+        stats = dict(engine1_name=self.names.get(a), engine2_name=self.names.get(b),
+                     engine1_won=wins, engine2_won=losses,
+                     black_won=black[0] + white[1], white_won=white[0] + black[1],
+                     draw=draws, total=wins + losses + draws)
+        if self.unexpected_endings:
+            stats['unexpected_endings'] = dict(self.unexpected_endings)
+        return stats
+
+    def print_unexpected_endings(self, prefix=''):
+        if self.unexpected_endings:
+            counts = ', '.join(f'{CSA.JAPANESE_END_GAMES.get(code, "その他")}={n}'
+                               for code, n in sorted(self.unexpected_endings.items()))
+            print(f'{prefix}反則・時間切れ {counts}')
 
     def summary(self, stats, games):
         wins, losses, draws = stats['engine1_won'], stats['engine2_won'], stats['draw']
@@ -588,6 +606,7 @@ class MatchStats:
         print(f"{stats['engine1_name']} vs {stats['engine2_name']}: "
               f"{wins}-{losses}-{draws} ({rate(wins, losses, draws):.1f}%)")
         print(f'Black vs White: {black}-{white}-{draws} ({rate(black, white, draws):.1f}%)')
+        self.print_unexpected_endings()
         for engine_id in self.ids:
             for side, counts in zip(('Black', 'White'), self.counts[engine_id]):
                 w, l, d = counts
@@ -658,13 +677,13 @@ class LeagueTable:
 
     def record(self, result):
         stage = result.spec.index // self.games_per_stage
-        self.pending[stage].append((result.spec, result.names, result.winner))
+        self.pending[stage].append((result.spec, result.names, result.winner, result.unexpected_ending))
 
     def publish_ready(self, games, sprt=None):
         while len(self.pending.get(self.next_stage, ())) == self.games_per_stage:
-            for spec, names, winner in self.pending.pop(self.next_stage):
+            for spec, names, winner, unexpected_ending in self.pending.pop(self.next_stage):
                 ids = tuple(sorted((spec.black_id, spec.white_id)))
-                self.stats[ids].add(spec, names, winner)
+                self.stats[ids].add(spec, names, winner, unexpected_ending)
             self.next_stage += 1
             print(f'{self.next_stage * 2} of {games} games finished.')
             for stats in self.stats.values():
@@ -672,6 +691,7 @@ class LeagueTable:
                 w, l, d = result['engine1_won'], result['engine2_won'], result['draw']
                 print(f"{result['engine1_name']} vs {result['engine2_name']}: "
                       f"{w}-{l}-{d} ({rate(w, l, d):.1f}%)")
+                stats.print_unexpected_endings()
             if sprt is not None:
                 sprt.print_status(self.stats[sprt.pair].names)
 
@@ -762,7 +782,7 @@ class Match:
             spec = result.spec
             pair = tuple(sorted((spec.black_id, spec.white_id)))
             stats = self.stats[pair]
-            stats.add(spec, result.names, result.winner)
+            stats.add(spec, result.names, result.winner, result.unexpected_ending)
             decided = False
             if active and self.sprt is not None and pair == self.sprt.pair:
                 stride = self.table.games_per_stage if self.table else 2
@@ -939,7 +959,8 @@ def main(engine1: str, engine2: str, options1: dict | None = None, options2: dic
     :param concurrency: Number of workers playing independently.
     :param worker_options: One entry per engine, either None or one option dictionary per worker.
     :param sprt: Optional sequential test on color-swapped pairs. Requires an even game limit.
-    :return: Dictionary containing game results and statistics.
+    :return: Dictionary containing game results and statistics. When unexpected endings occur,
+             unexpected_endings contains their counts by CSA endgame code.
     """
 
     configs = _engine_configs((engine1, engine2), names, (options1, options2),
@@ -984,6 +1005,10 @@ def _run(configs, config, games, opening, seed, index, no_swap, csa, multi_csa, 
         unit = 'pair' if pairs == 1 else 'pairs'
         print(f'SPRT: no decision after {pairs} {unit} (game limit reached)')
     if table is not None:
+        for pair, stats in match.stats.items():
+            if stats.unexpected_endings != table.stats[pair].unexpected_endings:
+                a, b = pair
+                stats.print_unexpected_endings(f'{stats.names[a]} vs {stats.names[b]}: ')
         return [match.snapshot(pair) for pair in LEAGUE_PAIRS]
     return match.snapshot((0, 1))
 

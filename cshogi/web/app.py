@@ -303,9 +303,12 @@ def run(engine1: Optional[str] = None, engine2: Optional[str] = None, options1: 
                 'eval': eval,
                 'pv': ' '.join(pv),
                 })
+        ending = CSA.JAPANESE_END_GAMES[kif.endgame]
+        if kif.endgame not in ('%+ILLEGAL_ACTION', '%-ILLEGAL_ACTION'):
+            ending = TURN_SYMBOLS[board.turn] + ending
         moves.append({
-            'number': i + 2,
-            'kif_move': TURN_SYMBOLS[(i + 1) % 2] + CSA.JAPANESE_END_GAMES[kif.endgame],
+            'number': len(moves) + 1,
+            'kif_move': ending,
             'time': 0,
             'move': 0,
             'eval': 'null',

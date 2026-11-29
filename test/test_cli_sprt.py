@@ -25,7 +25,8 @@ class TestMatchSprt(unittest.TestCase):
         colors = (spec.black_id, spec.white_id)
         winner = None if winner_id is None else colors.index(winner_id)
         names = tuple('ABC'[engine] for engine in colors)
-        result = cli.GameResult(spec, names, winner, '', f'game {spec.index}', ())
+        code = '%SENNICHITE' if winner is None else '%TORYO'
+        result = cli.GameResult(spec, names, winner, code, f'game {spec.index}', ())
         match.report(result, None, '')
 
     def test_out_of_order_pairs_and_callback_snapshots(self):
@@ -94,9 +95,9 @@ class TestSprtInterface(unittest.TestCase):
     def setUp(self):
         # A plays the first move as Black; its opponent always resigns.
         candidate = EngineFixture(['7g7f', 'resign'])
-        opponent = EngineFixture(['resign'])
+        self.opponent = EngineFixture(['resign'])
         def engine(name, **kwargs):
-            return (candidate if name == 'A' else opponent).engine(name, **kwargs)
+            return (candidate if name == 'A' else self.opponent).engine(name, **kwargs)
 
         engines = patch.object(cli, 'Engine', side_effect=engine)
         self.engines = engines.start()
@@ -146,12 +147,14 @@ class TestSprtInterface(unittest.TestCase):
         self.engines.assert_not_called()
 
     def test_league_cli_decision_before_standings(self):
+        self.opponent.moves = ['win']
         args = 'A B C --games 4 --sprt 0 5 --sprt-engines 2 1 --sprt-alpha .499 --sprt-beta .499'
         with redirect_stdout(io.StringIO()) as output:
             cli._cli(args.split())
         self.assertEqual(output.getvalue().count('SPRT: B vs A H0 accepted after 1 pair'), 1)
         self.assertNotIn('games finished.', output.getvalue())
         self.assertNotIn('game limit reached', output.getvalue())
+        self.assertEqual(output.getvalue().splitlines()[-1], 'A vs B: 反則・時間切れ 反則負け=1')
 
     def test_invalid_cli_before_start(self):
         for args, message in (
