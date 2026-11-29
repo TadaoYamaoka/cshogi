@@ -34,7 +34,10 @@ namespace parser {
             (*this)["RY"] = Dragon;
         }
         PieceType value(const std::string& str) const {
-            return this->find(str)->second;
+            const auto it = find(str);
+            if (it == end())
+                throw std::domain_error("Invalid CSA piece type: " + str);
+            return it->second;
         }
     };
     const StringToPieceTypeCSA stringToPieceTypeCSA;
@@ -73,7 +76,10 @@ namespace parser {
             (*this)["-RY"] = WDragon;
         }
         Piece value(const std::string& str) const {
-            return this->find(str)->second;
+            const auto it = find(str);
+            if (it == end())
+                throw std::domain_error("Invalid CSA piece: " + str);
+            return it->second;
         }
     };
     const StringToPieceCSA stringToPieceCSA;
@@ -145,6 +151,8 @@ namespace parser {
             std::string line;
             while (!is.bad() && !is.eof()) {
                 std::getline(is, line);
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
                 if (line[0] == '\0') {
                 }
                 else if (line[0] == '\'') {
@@ -206,7 +214,7 @@ namespace parser {
                     informations.emplace_back(line);
                 }
                 else if (line[0] == 'P') {
-                    position_lines.push_back(line);
+                    position_lines.push_back(line.substr(0, line.find(",'")));
                 }
                 else if (line[0] == COLOR_SYMBOLS[0] || line[0] == COLOR_SYMBOLS[1]) {
                     if (line.size() == 1) {
@@ -276,6 +284,9 @@ namespace parser {
                 line_no += 1;
             }
 
+            if (!pos_initialized && !position_lines.empty())
+                throw std::domain_error("Missing side to move in CSA position");
+
             if (lose_color == Black)
                 win = WhiteWin;
             else if (lose_color == White)
@@ -291,7 +302,7 @@ namespace parser {
             int file_index;
             Piece piece;
             int pieces_in_hand[PieceNone] = {};
-            Piece pieces_in_board[9][9];
+            Piece pieces_in_board[9][9] = {};
 
             // ex.) P1 - KY - KE - GI - KI - OU - KI - GI - KE - KY
             for (auto line : position_block_lines) {
@@ -315,34 +326,47 @@ namespace parser {
                 else {
                     auto itrColor = std::find(COLOR_SYMBOLS.begin(), COLOR_SYMBOLS.end(), line[1]);
                     if (itrColor != COLOR_SYMBOLS.end()) {
-                        int index = 2;
-                        while (index < line.size()) {
-                            rank_index = std::stoi(line.substr(index, 1));
-                            index += 1;
-                            file_index = std::stoi(line.substr(index, 1));
-                            index += 1;
-                            piece = stringToPieceCSA.value((*itrColor) + line.substr(index, 2));
-                            index += 2;
-                            if (rank_index == 0 && file_index == 0) {
-                                // piece in hand
+                        if ((line.size() - 2) % 4 != 0)
+                            throw std::domain_error("Invalid position line: " + line);
+                        for (size_t index = 2; index < line.size(); index += 4) {
+                            const char file = line[index];
+                            const char rank = line[index + 1];
+                            piece = stringToPieceCSA.value((*itrColor) + line.substr(index + 2, 2));
+                            if (file == '0' && rank == '0') {
+                                if (pieceToPieceType(piece) > Gold)
+                                    throw std::domain_error("Invalid piece in hand: " + line);
                                 pieces_in_hand[piece] += 1;
                             }
                             else {
-                                pieces_in_board[(rank_index - 1)][(file_index - 1)] = piece;
+                                if (file < '1' || file > '9' || rank < '1' || rank > '9')
+                                    throw std::domain_error("Invalid square: " + line);
+                                Piece& square = pieces_in_board[rank - '1']['9' - file];
+                                if (square != Empty)
+                                    throw std::domain_error("Square already occupied: " + line);
+                                square = piece;
                             }
                         }
                     }
                     else if (line[1] >= '1' && line[1] <= '9') {
+                        if (line.size() != 29)
+                            throw std::domain_error("Invalid position line: " + line);
                         rank_index = line[1] - '1';
                         file_index = 0;
                         for (int index = 2; index < 29; index += 3) {
                             piece = stringToPieceCSA.value(line.substr(index, 3));
-                            pieces_in_board[rank_index][file_index] = piece;
+                            if (piece != Empty) {
+                                Piece& square = pieces_in_board[rank_index][file_index];
+                                if (square != Empty)
+                                    throw std::domain_error("Square already occupied: " + line);
+                                square = piece;
+                            }
 
                             file_index += 1;
                         }
                     }
                     else if (line[1] == 'I') { // PI
+                        if ((line.size() - 2) % 4 != 0)
+                            throw std::domain_error("Invalid position line: " + line);
                         const Piece initial_board[9][9] = {
                             { WLance, WKnight, WSilver, WGold, WKing, WGold, WSilver, WKnight, WLance },
                             { Empty, WRook, Empty, Empty, Empty, Empty, Empty, WBishop, Empty },
