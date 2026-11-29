@@ -120,7 +120,7 @@ extras_require = {
 
 setup_kwargs = {
     "name": "cshogi",
-    "version": "1.3.2",
+    "version": "1.3.3",
     "description": "A fast Python shogi library",
     "long_description": None,
     "author": "Tadao Yamaoka",
