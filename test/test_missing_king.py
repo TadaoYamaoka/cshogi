@@ -85,6 +85,19 @@ class PackedPositionTest(unittest.TestCase):
                 board.set_psfen(packed)
                 self.assertEqual(board.sfen(), sfen)
 
+    def test_invalid_final_huffman_code(self):
+        # The last byte holds a pawn (3 bits) and a gold (5 bits) in hand.
+        sfen = "lns1kgsnl/1r5b1/1pppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w gp 1"
+        board = cshogi.Board(sfen)
+        for encode, decode in ((board.to_hcp, cshogi.Board().set_hcp),
+                               (board.to_psfen, cshogi.Board().set_psfen)):
+            with self.subTest(format=encode.__name__):
+                data = np.empty(32, dtype=np.uint8)
+                encode(data)
+                data[-1] = 0x06  # Invalid in both formats.
+                with self.assertRaisesRegex(RuntimeError, "incorrect Huffman code"):
+                    decode(data)
+
     def test_invalid_king_fields(self):
         board = cshogi.Board()
         for black, white in ((0, 0), (83, 0), (81, 83)):

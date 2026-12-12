@@ -3373,7 +3373,7 @@ void Position::set_hcp(const char* hcp_data) {
             continue;
         HuffmanCode hc = {0, 0};
         Piece pc = PieceNone;
-        while (hc.numOfBits <= 8) {
+        while (hc.numOfBits < 8) {
             hc.code |= bs.getBit() << hc.numOfBits++;
             pc = HuffmanCodedPos::boardCodeToPieceHash.value(hc.key);
             if (pc != PieceNone) {
@@ -3388,7 +3388,7 @@ void Position::set_hcp(const char* hcp_data) {
     while (bs.data() != std::end(tmp.data)) {
         HuffmanCode hc = {0, 0};
         Piece pc = PieceNone;
-        while (hc.numOfBits <= 8) {
+        while (hc.numOfBits < 8) {
             hc.code |= bs.getBit() << hc.numOfBits++;
             pc = HuffmanCodedPos::handCodeToPieceHash.value(hc.key);
             if (pc == Empty)
@@ -3457,7 +3457,7 @@ void Position::set_psfen(const char* psfen_data) {
             continue;
         HuffmanCode hc = { 0, 0 };
         Piece pc = PieceNone;
-        while (hc.numOfBits <= 8) {
+        while (hc.numOfBits < 8) {
             hc.code |= bs.getBit() << hc.numOfBits++;
             pc = PackedSfen::boardCodeToPieceHash.value(hc.key);
             if (pc != PieceNone) {
@@ -3472,7 +3472,7 @@ void Position::set_psfen(const char* psfen_data) {
     while (bs.data() != std::end(tmp.data)) {
         HuffmanCode hc = { 0, 0 };
         Piece pc = PieceNone;
-        while (hc.numOfBits <= 8) {
+        while (hc.numOfBits < 8) {
             hc.code |= bs.getBit() << hc.numOfBits++;
             pc = PackedSfen::handCodeToPieceHash.value(hc.key);
             if (pc == Empty)
