@@ -2906,13 +2906,11 @@ std::string Position::toCSAPos() const {
 
 void Position::toHuffmanCodedPos(u8* data) const {
     std::fill(data, data + 32, 0);
-    BitStream bs(data);
-    // 手番 (1bit)
-    bs.putBit(turn());
-
-    // 玉の位置 (7bit * 2)
-    bs.putBits(kingSquare(Black), 7);
-    bs.putBits(kingSquare(White), 7);
+    int sq0 = kingSquare(Black), sq1 = kingSquare(White);
+    const int missing = (sq0 == SquareNum) + (sq1 == SquareNum);
+    // 玉が欠けた分だけ盤面列を前から詰め、ヘッダと重なる先頭ビットを最後に移す。
+    BitStream bs(data, 15 - missing, data + 32);
+    auto prefix = bs;
 
     // 駒箱枚数
     int32_t hp_count[8] = {18, 4, 4, 4, 4, 2, 2, 0};
@@ -2944,7 +2942,15 @@ void Position::toHuffmanCodedPos(u8* data) const {
         for (int32_t n = 0; n < hp_count[hp]; ++n)
             bs.putBits(hc.code, hc.numOfBits);
     }
-    assert(bs.curr() == 0);
+    if (bs.data() != data + 32 || bs.curr() != 0)
+        throw std::runtime_error("incorrect HuffmanCodedPos length");
+
+    if (sq0 == SquareNum)
+        sq0 += prefix.getBit();
+    if (sq1 == SquareNum)
+        sq1 += prefix.getBit();
+    data[0] = (sq0 << 1) | turn();
+    data[1] = (data[1] & 0x80) | sq1;
 }
 
 void Position::toPackedSfen(u8* data) const {
@@ -3334,7 +3340,7 @@ void Position::set_hcp(const char* hcp_data) {
     clear();
 
     HuffmanCodedPos tmp(hcp_data); // ローカルにコピー
-    BitStream bs(tmp.data);
+    BitStream bs(tmp.data, 0, std::end(tmp.data));
 
     // 手番
     turn_ = static_cast<Color>(bs.getBit());
@@ -3342,31 +3348,49 @@ void Position::set_hcp(const char* hcp_data) {
     // 玉の位置
     Square sq0 = (Square)bs.getBits(7);
     Square sq1 = (Square)bs.getBits(7);
-    setPiece(BKing, static_cast<Square>(sq0));
-    setPiece(WKing, static_cast<Square>(sq1));
+    if (sq0 > SquareNum + 1 || sq1 > SquareNum + 1 || (sq0 < SquareNum && sq0 == sq1))
+        throw std::runtime_error("incorrect HuffmanCodedPos king square");
+    if (sq0 < SquareNum)
+        setPiece(BKing, static_cast<Square>(sq0));
+    if (sq1 < SquareNum)
+        setPiece(WKing, static_cast<Square>(sq1));
+
+    // 不在側の玉欄に退避した盤面列の先頭ビットを bit 15 の直前に戻す。
+    const int missing = (sq0 >= SquareNum) + (sq1 >= SquareNum);
+    if (missing) {
+        tmp.data[1] &= 0x80;
+        bs = BitStream(tmp.data, 15 - missing, std::end(tmp.data));
+        auto prefix = bs;
+        if (sq0 >= SquareNum)
+            prefix.putBit(sq0 - SquareNum);
+        if (sq1 >= SquareNum)
+            prefix.putBit(sq1 - SquareNum);
+    }
 
     // 盤上の駒
     for (Square sq = SQ11; sq < SquareNum; ++sq) {
         if (pieceToPieceType(piece(sq)) == King) // piece(sq) は BKing, WKing, Empty のどれか。
             continue;
         HuffmanCode hc = {0, 0};
+        Piece pc = PieceNone;
         while (hc.numOfBits <= 8) {
             hc.code |= bs.getBit() << hc.numOfBits++;
-            if (HuffmanCodedPos::boardCodeToPieceHash.value(hc.key) != PieceNone) {
-                const Piece pc = HuffmanCodedPos::boardCodeToPieceHash.value(hc.key);
+            pc = HuffmanCodedPos::boardCodeToPieceHash.value(hc.key);
+            if (pc != PieceNone) {
                 if (pc != Empty)
-                    setPiece(HuffmanCodedPos::boardCodeToPieceHash.value(hc.key), sq);
+                    setPiece(pc, sq);
                 break;
             }
         }
-        if (HuffmanCodedPos::boardCodeToPieceHash.value(hc.key) == PieceNone)
+        if (pc == PieceNone)
             goto INCORRECT_HUFFMAN_CODE;
     }
     while (bs.data() != std::end(tmp.data)) {
         HuffmanCode hc = {0, 0};
+        Piece pc = PieceNone;
         while (hc.numOfBits <= 8) {
             hc.code |= bs.getBit() << hc.numOfBits++;
-            const Piece pc = HuffmanCodedPos::handCodeToPieceHash.value(hc.key);
+            pc = HuffmanCodedPos::handCodeToPieceHash.value(hc.key);
             if (pc == Empty)
                 break;
             if (pc != PieceNone) {
@@ -3374,7 +3398,7 @@ void Position::set_hcp(const char* hcp_data) {
                 break;
             }
         }
-        if (HuffmanCodedPos::handCodeToPieceHash.value(hc.key) == PieceNone)
+        if (pc == PieceNone)
             goto INCORRECT_HUFFMAN_CODE;
     }
 

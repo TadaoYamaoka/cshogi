@@ -29,7 +29,7 @@ class MissingKingMoveGenerationTest(unittest.TestCase):
                 self.assertEqual(list(cshogi.Board(sfen).legal_moves), [])
 
 
-class PackedSfenTest(unittest.TestCase):
+class PackedPositionTest(unittest.TestCase):
     def test_wire_format(self):
         # Fixed wire data exercises both single-king headers and all four
         # two-bit board prefixes with no kings. Pb leaves pieces in the box.
@@ -61,6 +61,15 @@ class PackedSfenTest(unittest.TestCase):
                 board.set_psfen(np.frombuffer(wire, dtype=cshogi.PackedSfen))
                 self.assertEqual(board.sfen(), sfen)
 
+                # HCP shares the 15-bit header but uses different piece codes.
+                hcp = np.empty(1, dtype=cshogi.HuffmanCodedPos)
+                board.to_hcp(hcp)
+                self.assertEqual(int.from_bytes(hcp.tobytes()[:2], "little") & 0x7fff,
+                                 int.from_bytes(wire[:2], "little") & 0x7fff)
+                restored = cshogi.Board()
+                restored.set_hcp(hcp)
+                self.assertEqual(restored.sfen(), sfen)
+
     def test_single_king_header(self):
         ranks = (("9", 0), ("8P", 1))
         turns = (("b", 0), ("w", 1))
@@ -76,12 +85,14 @@ class PackedSfenTest(unittest.TestCase):
                 board.set_psfen(packed)
                 self.assertEqual(board.sfen(), sfen)
 
-    def test_invalid_psfen(self):
+    def test_invalid_king_fields(self):
         board = cshogi.Board()
         for black, white in ((0, 0), (83, 0), (81, 83)):
             wire = bytes([black << 1, white]) + bytes(30)
             with self.assertRaises(RuntimeError):
                 board.set_psfen(np.frombuffer(wire, dtype=cshogi.PackedSfen))
+            with self.assertRaises(RuntimeError):
+                board.set_hcp(np.frombuffer(wire, dtype=cshogi.HuffmanCodedPos))
 
 
 if __name__ == "__main__":

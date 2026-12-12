@@ -299,7 +299,7 @@ cdef extern from "cshogi.h":
         void setPly(const int ply)
         string toSFEN()
         string toCSAPos()
-        void toHuffmanCodedPos(char* data)
+        void toHuffmanCodedPos(char* data) except +
         void toPackedSfen(char* data) except +
         int piece(const int sq)
         int kingSquare(const int c)
