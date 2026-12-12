@@ -75,14 +75,18 @@ using StateListPtr = std::unique_ptr<std::deque<StateInfo>>;
 class BitStream {
 public:
     // 読み込む先頭データのポインタをセットする。
-    BitStream(u8* d) : data_(d), curr_() {}
+    BitStream(u8* d, int bitOffset = 0, u8* end = nullptr)
+        : data_(d + bitOffset / 8), curr_(bitOffset % 8), end_(end) {}
     // 読み込む先頭データのポインタをセットする。
     void set(u8* d) {
         data_ = d;
         curr_ = 0;
+        end_ = nullptr;
     }
     // １ bit 読み込む。どこまで読み込んだかを表す bit の位置を 1 個進める。
     u8 getBit() {
+        if (data_ == end_)
+            throw std::runtime_error("unexpected end of bit stream");
         const u8 result = (*data_ & (1 << curr_++)) ? 1 : 0;
         if (curr_ == 8) {
             ++data_;
@@ -100,6 +104,8 @@ public:
     }
     // 1 bit 書き込む。
     void putBit(const u8 bit) {
+        if (data_ == end_)
+            throw std::runtime_error("bit stream overflow");
         assert(bit <= 1);
         *data_ |= bit << curr_++;
         if (curr_ == 8) {
@@ -122,6 +128,7 @@ public:
 private:
     u8* data_;
     int curr_; // 1byte 中の bit の位置
+    u8* end_;
 };
 
 union HuffmanCode {

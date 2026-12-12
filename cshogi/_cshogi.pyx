@@ -300,7 +300,7 @@ cdef extern from "cshogi.h":
         string toSFEN()
         string toCSAPos()
         void toHuffmanCodedPos(char* data)
-        void toPackedSfen(char* data)
+        void toPackedSfen(char* data) except +
         int piece(const int sq)
         int kingSquare(const int c)
         bool inCheck()
