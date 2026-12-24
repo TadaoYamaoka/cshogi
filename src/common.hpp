@@ -22,6 +22,11 @@
 #ifndef APERY_COMMON_HPP
 #define APERY_COMMON_HPP
 
+// AVX2 のコードを使うかどうかは、コンパイラの設定 (-march、/arch) に合わせる。
+#if defined(__AVX2__) && !defined(HAVE_AVX2)
+#define HAVE_AVX2
+#endif
+
 #if defined(__arm64__) || defined(__aarch64__)
 #undef HAVE_SSE2
 #undef HAVE_SSE4
@@ -62,7 +67,7 @@
 #include <cfloat>
 //#include <boost/align/aligned_alloc.hpp>
 
-#if defined (HAVE_BMI2) || defined (HAVE_AVX2)
+#if defined (HAVE_BMI2) || defined (HAVE_AVX2) || defined (HAVE_SSE4)
 #include <immintrin.h>
 #endif
 

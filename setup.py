@@ -1,4 +1,6 @@
+import os
 import platform
+import sys
 from setuptools import setup
 from Cython.Build import build_ext, cythonize
 from setuptools import Extension
@@ -6,13 +8,16 @@ from setuptools import Extension
 
 class MyBuildExt(build_ext):
     def build_extensions(self):
-        if self.compiler.compiler_type == "unix":
+        if self.compiler.compiler_type in ("unix", "mingw32", "cygwin"):
             machine = platform.machine().lower()
             for e in self.extensions:
                 e.extra_compile_args.extend(
                     [
                         "-std=c++17",
                         "-Wno-enum-constexpr-conversion",
+                        # mingw32 の既定は -O1 で、NDEBUG も付かない (assert が残って遅くなる)
+                        "-O3",
+                        "-DNDEBUG",
                     ]
                 )
 
@@ -20,8 +25,8 @@ class MyBuildExt(build_ext):
                     # AMD64/x86_64
                     e.extra_compile_args.extend(
                         [
-                            "-msse4.2",
-                            "-mavx2",
+                            # HAVE_AVX2 は、ここの設定に合わせて common.hpp が決める
+                            "-march=" + os.environ.get("CSHOGI_MARCH", "native"),
                         ]
                     )
                 elif machine == "aarch64":
@@ -34,6 +39,9 @@ class MyBuildExt(build_ext):
                     e.extra_compile_args.extend([
                         "-mcpu=apple-m1",
                     ])
+                if self.compiler.compiler_type == "mingw32" and "MSC v." in sys.version:
+                    # python.org の Python 用: libstdc++ などの DLL を不要にする
+                    e.extra_link_args.append("-static")
         elif self.compiler.compiler_type == "msvc":
             for e in self.extensions:
                 e.extra_compile_args.extend(
@@ -47,6 +55,8 @@ class MyBuildExt(build_ext):
 
     def finalize_options(self):
         super(MyBuildExt, self).finalize_options()
+        # CSHOGI_MARCH などを変えても build フォルダの古い結果が使われるので、必ずコンパイルし直す
+        self.force = True
         try:
             __builtins__.__NUMPY_SETUP__ = False
         except:
@@ -84,7 +94,6 @@ ext_modules = [
         define_macros=[
             ("HAVE_SSE4", None),
             ("HAVE_SSE42", None),
-            ("HAVE_AVX2", None),
         ],
     ),
     Extension(
@@ -135,5 +144,7 @@ setup_kwargs = {
     "ext_modules": cythonize(ext_modules, language_level="3"),
     "cmdclass": {"build_ext": MyBuildExt},
 }
+
+setup_kwargs["version"] += "+native"
 
 setup(**setup_kwargs)
