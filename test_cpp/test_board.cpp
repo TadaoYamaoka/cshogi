@@ -619,6 +619,31 @@ TEST(TestBoard, mateMoveIn1Ply_knight_double_check) {
     expect_mate_move_in_1(__rotate_sfen(promotionSfen), "5f6h+");
 }
 
+TEST(Mate, EvasionPickerPreservesEagerOrder) {
+    initTable();
+    Position::initZobrist();
+
+    for (const char* sfen : {
+        "k3r4/9/9/5G3/4K4/9/7b1/9/9 b G 1",
+        "k3r4/9/9/5G3/4K4/9/9/9/9 b G 1",
+        "k3r4/9/9/5G3/4K4/1b7/7b1/9/9 b G 1", // 4e で後段に移り、残った玉の候補 6d も非合法。
+        "k3r4/9/9/5G3/4K4/1b7/6b2/9/9 b G 1", // 両王手。6d は玉の移動先として非合法。
+    }) {
+        SCOPED_TRACE(sfen);
+        Position pos(sfen);
+        ASSERT_TRUE(pos.inCheck());
+
+        MoveList<Legal> eager(pos);
+        ASSERT_FALSE(eager.end());
+        ns_mate::EvasionMovePicker picker(pos);
+        const Bitboard pinned = pos.pinnedBB();
+        for (; !eager.end(); ++eager)
+            ASSERT_EQ(eager.move().value(), picker.nextLegal(pos, pinned).value());
+        EXPECT_FALSE(picker.nextLegal(pos, pinned));
+        EXPECT_FALSE(picker.nextLegal(pos, pinned));
+    }
+}
+
 #ifdef CSHOGI_ENABLE_EXHAUSTIVE_MATE_TESTS
 TEST(TestBoard, AllMate5Positions) {
     // 詰将棋500万問の5手詰め局面集
