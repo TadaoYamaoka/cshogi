@@ -949,18 +949,22 @@ private:
 class __OslDfPn
 {
 public:
-    __OslDfPn() {}
+    __OslDfPn() = default;
+    // OslDfPn のコピーは設定だけを引き継ぐ。読み筋も探索結果とともに初期化する。
+    __OslDfPn(const __OslDfPn& other) : dfpn(other.dfpn) {}
+    __OslDfPn& operator=(const __OslDfPn& other) {
+        if (this != &other) {
+            dfpn = other.dfpn;
+            pv.clear();
+        }
+        return *this;
+    }
     __OslDfPn(const int max_depth, const uint32_t max_search_node, const int draw_ply) : dfpn(max_depth, max_search_node, draw_ply) {}
     bool search(__Board& board) {
-        pv.clear();
-        const bool result = dfpn.dfpn(board.pos);
-        if (result) {
-            dfpn.get_pv(board.pos, pv);
-        }
-        return result;
+        return finish_search(board, dfpn.dfpn(board.pos));
     }
     bool search_andnode(__Board& board) {
-        return dfpn.dfpn_andnode(board.pos);
+        return finish_search(board, dfpn.dfpn_andnode(board.pos));
     }
     void stop(bool is_stop) {
         dfpn.dfpn_stop(is_stop);
@@ -969,7 +973,6 @@ public:
         return dfpn.dfpn_move(board.pos).value();
     }
     void get_pv(__Board& board) {
-        pv.clear();
         dfpn.get_pv(board.pos, pv);
     }
 
@@ -984,6 +987,7 @@ public:
     }
     void set_hash(const uint64_t hash_mb) {
         dfpn.set_hash(hash_mb);
+        pv.clear();
     }
 
     uint64_t get_searched_node() {
@@ -995,6 +999,16 @@ public:
 
     std::vector<u32> pv;
 private:
+    bool finish_search(__Board& board, const bool found) {
+        if (found) {
+            get_pv(board);
+        }
+        else {
+            pv.clear();
+        }
+        return found;
+    }
+
     OslDfPn dfpn;
 };
 

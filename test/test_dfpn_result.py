@@ -30,6 +30,20 @@ class DfPnResultTest(unittest.TestCase):
         found = dfpn.search(board)
         return dfpn, found
 
+    def test_node_limit_range(self):
+        for cls in self.CLASSES:
+            solver = cls()
+            for nodes in (0, 2**31 - 1, 2**31, 2**32 - 1):
+                with self.subTest(cls=cls, nodes=nodes):
+                    cls(nodes=nodes)
+                    solver.set_max_search_node(nodes)
+            for nodes in (-1, 2**32):
+                with self.subTest(cls=cls, nodes=nodes):
+                    with self.assertRaises(OverflowError):
+                        cls(nodes=nodes)
+                    with self.assertRaises(OverflowError):
+                        solver.set_max_search_node(nodes)
+
     def test_constants(self):
         for cls in self.CLASSES:
             with self.subTest(cls=cls):

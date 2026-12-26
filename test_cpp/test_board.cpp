@@ -2,6 +2,8 @@
 
 #include "../src/cshogi.h"
 #include <array>
+#include <limits>
+#include <stdexcept>
 
 namespace {
 std::string join_pv_usi(const std::vector<u32>& pv) {
@@ -932,6 +934,284 @@ TEST(TestDfPn, get_pv_issue56) {
         "7f5d 5c5d 5b4a+ P*7b 8b7b+ B*5b 7b5b 3b2a B*4c 2b3b 4c3b+ 1b3b 5b3b 2a3b R*3a 3b2b B*3c 2b1c 3a1a+ R*1b 1a1b 1c1b R*1a",
         pvUsi
     );
+}
+
+TEST(TestDfPn, pv_limits) {
+    initTable();
+    Position::initZobrist();
+    Position pos(std::string("+B+R5n1/5gk2/p1pps1gp1/4ppnsK/6pP1/1PPSP3L/PR1P1PP2/6S2/L2G1G3 w B2N2LP2p 1"));
+    const auto original = pos.toSFEN();
+    OslDfPn solver(3, 100000, 256);
+    solver.set_hash(1);
+    std::vector<u32> pv;
+    ASSERT_TRUE(solver.dfpn(pos));
+    EXPECT_EQ(3, solver.pv_depth(pos, true));
+    solver.get_pv(pos, pv);
+    ASSERT_EQ(3u, pv.size());
+    const auto line = pv;
+
+    for (int depth : { 2, 1, 0, -1 }) {
+        SCOPED_TRACE(depth);
+        solver.set_maxdepth(depth);
+        EXPECT_EQ(-1, solver.pv_depth(pos, true));
+        solver.get_pv(pos, pv);
+        EXPECT_TRUE(pv.empty());
+        EXPECT_FALSE(solver.dfpn(pos));
+        EXPECT_EQ(-1, solver.pv_depth(pos, true));
+        solver.get_pv(pos, pv);
+        EXPECT_TRUE(pv.empty());
+        EXPECT_EQ(original, pos.toSFEN());
+    }
+
+    solver.set_maxdepth(3);
+    solver.set_draw_ply(2);
+    EXPECT_EQ(-1, solver.pv_depth(pos, true));
+    solver.get_pv(pos, pv);
+    EXPECT_TRUE(pv.empty());
+    solver.set_draw_ply(3);
+    solver.get_pv(pos, pv);
+    EXPECT_EQ(line, pv);
+
+    StateInfo states[3];
+    for (size_t i = 0; i < line.size(); ++i) {
+        pos.doMove(Move(line[i]), states[i]);
+    }
+    solver.set_maxdepth(0);
+    EXPECT_EQ(0, solver.pv_depth(pos, false));
+    for (auto it = line.rbegin(); it != line.rend(); ++it) {
+        pos.undoMove(Move(*it));
+    }
+    EXPECT_EQ(original, pos.toSFEN());
+}
+
+TEST(TestDfPn, zero_node_limit) {
+    initTable();
+    Position::initZobrist();
+    Position pos(std::string("+B+R5n1/5gk2/p1pps1gp1/4ppnsK/6pP1/1PPSP3L/PR1P1PP2/6S2/L2G1G3 w B2N2LP2p 1"));
+    OslDfPn solver(10, 100000, 256);
+    solver.set_hash(1);
+    ASSERT_TRUE(solver.dfpn(pos));
+    const Move first = solver.dfpn_move(pos);
+    ASSERT_TRUE(first);
+    solver.set_max_search_node(0);
+    StateInfo st;
+    pos.doMove(first, st);
+    EXPECT_FALSE(solver.dfpn_andnode(pos));
+    EXPECT_EQ(OslDfPn::Unknown, solver.get_result());
+    EXPECT_EQ(0u, solver.searchedNode);
+    pos.undoMove(first);
+    EXPECT_FALSE(solver.dfpn(pos));
+    EXPECT_EQ(OslDfPn::Unknown, solver.get_result());
+    EXPECT_EQ(0u, solver.searchedNode);
+}
+
+TEST(TestDfPn, osl_capacity_limits) {
+    initTable();
+    Position::initZobrist();
+    __Board board("+B+R5n1/5gk2/p1pps1gp1/4ppnsK/6pP1/1PPSP3L/PR1P1PP2/6S2/L2G1G3 w B2N2LP2p 1");
+    __OslDfPn solver(std::numeric_limits<int>::max(), 100000, 3);
+    solver.set_hash(0);
+    ASSERT_TRUE(solver.search(board));
+    const auto line = solver.pv;
+    ASSERT_EQ(3u, line.size());
+
+    // バイト換算が初めて溢れる値。失敗した設定は直前の探索結果を変えない。
+    EXPECT_THROW(solver.set_hash(uint64_t{1} << 44), std::length_error);
+    EXPECT_THROW(solver.set_hash(std::numeric_limits<uint64_t>::max()), std::length_error);
+    EXPECT_EQ(OslDfPn::Mate, solver.get_result());
+    EXPECT_EQ(line, solver.pv);
+    ASSERT_TRUE(solver.search(board));
+    EXPECT_EQ(line, solver.pv);
+
+    solver.set_draw_ply(0);
+    EXPECT_FALSE(solver.search(board));
+    EXPECT_EQ(0u, solver.get_searched_node());
+    EXPECT_TRUE(solver.pv.empty());
+}
+
+TEST(TestDfPn, reset_search_state) {
+    initTable();
+    Position::initZobrist();
+    __Board board("ln1g3+Rl/2sk1s+P2/2ppppb1p/p1b3p2/8P/P4P3/2PPP1P2/1+r2GS3/LN+p2KGNL w GN2Ps 36");
+    __OslDfPn source(10, 100000, 256);
+    source.set_hash(1);
+    ASSERT_TRUE(source.search(board));
+    const auto line = source.pv;
+    ASSERT_EQ(7u, line.size());
+
+    const auto expect_reset = [&](__OslDfPn& solver) {
+        EXPECT_EQ(OslDfPn::Unknown, solver.get_result());
+        EXPECT_EQ(0u, solver.get_searched_node());
+        EXPECT_EQ(0, solver.get_move(board));
+        EXPECT_TRUE(solver.pv.empty());
+        solver.get_pv(board);
+        EXPECT_TRUE(solver.pv.empty());
+    };
+    __OslDfPn copy(source);
+    expect_reset(copy);
+    ASSERT_TRUE(copy.search(board));
+    EXPECT_EQ(line, copy.pv);
+    copy = source;
+    expect_reset(copy);
+    const auto& self = source;
+    source = self;
+    EXPECT_EQ(OslDfPn::Mate, source.get_result());
+    EXPECT_EQ(line, source.pv);
+
+    source.set_hash(2);
+    expect_reset(source);
+    ASSERT_TRUE(source.search(board));
+    EXPECT_EQ(line, source.pv);
+}
+
+TEST(TestDfPn, pv_prefix_at_depth_limit) {
+    initTable();
+    Position::initZobrist();
+    __Board board("ln1g4l/3k5/3ppN2b/p1ps1G2p/4n1+R2/1PP6/P1NPPS2P/1pGS1G3/L3KP2L b RBSP4p 85");
+    const auto original = board.toSFEN();
+    __OslDfPn solver(11, 10000, 256);
+    solver.set_hash(4);
+    ASSERT_TRUE(solver.search(board));
+    const auto full = solver.pv;
+    ASSERT_EQ(11u, full.size());
+    for (int depth : { 10, 9 }) {
+        SCOPED_TRACE(depth);
+        solver.set_maxdepth(depth);
+        ASSERT_TRUE(solver.search(board));
+        const std::vector<u32> prefix(full.begin(), full.begin() + depth);
+        EXPECT_EQ(prefix, solver.pv);
+        solver.get_pv(board);
+        EXPECT_EQ(prefix, solver.pv);
+        EXPECT_EQ(original, board.toSFEN());
+    }
+}
+
+TEST(TestDfPn, pv_depth_after_limit_change) {
+    initTable();
+    Position::initZobrist();
+    __Board board("ln1g4l/3k5/3ppN2b/p1ps1G2p/4n1+R2/1PP6/P1NPPS2P/1pGS1G3/L3KP2L b RBSP4p 85");
+    OslDfPn solver(9, 10000, 256);
+    solver.set_hash(4);
+    ASSERT_TRUE(solver.dfpn(board.pos));
+    EXPECT_EQ(11, solver.pv_depth(board.pos, true));
+    std::vector<u32> line;
+    solver.set_maxdepth(11);
+    solver.get_pv(board.pos, line);
+    ASSERT_EQ(11u, line.size());
+
+    const auto check_depth = [&](bool attack, int offset) {
+        const auto original = board.toSFEN();
+        const auto nodes = solver.searchedNode;
+        std::vector<u32> pv;
+        for (int depth : { 9, 10, 11, 10, 9 }) {
+            SCOPED_TRACE(depth);
+            solver.set_maxdepth(depth);
+            EXPECT_EQ(11 - offset, solver.pv_depth(board.pos, attack));
+            solver.get_pv(board.pos, pv);
+            const std::vector<u32> prefix(line.begin() + offset, line.begin() + std::min(11, offset + depth));
+            EXPECT_EQ(prefix, pv);
+            EXPECT_EQ(original, board.toSFEN());
+            EXPECT_EQ(nodes, solver.searchedNode);
+        }
+    };
+    check_depth(true, 0);
+    board.push(line.front());
+    ASSERT_TRUE(solver.dfpn_andnode(board.pos));
+    check_depth(false, 1);
+}
+
+TEST(TestDfPn, pv_switch_root) {
+    initTable();
+    Position::initZobrist();
+    __Board board("+B+R5n1/5gk2/p1pps1gp1/4ppnsK/6pP1/1PPSP3L/PR1P1PP2/6S2/L2G1G3 w B2N2LP2p 1");
+    __OslDfPn solver(10, 100000, 256);
+    solver.set_hash(1);
+    ASSERT_TRUE(solver.search(board));
+    const auto line = solver.pv;
+    ASSERT_EQ(3u, line.size());
+    board.push(line.front());
+    const auto before = board.toSFEN();
+    const std::vector<u32> replies(line.begin() + 1, line.end());
+    ASSERT_TRUE(solver.search_andnode(board));
+    EXPECT_EQ(replies, solver.pv);
+    solver.get_pv(board);
+    EXPECT_EQ(replies, solver.pv);
+    EXPECT_EQ(before, board.toSFEN());
+
+    board.push(replies.front());
+    solver.get_pv(board);
+    EXPECT_EQ(std::vector<u32>{ line.back() }, solver.pv);
+    board.pop();
+    solver.get_pv(board);
+    EXPECT_EQ(replies, solver.pv);
+    solver.set_max_search_node(0);
+    EXPECT_FALSE(solver.search_andnode(board));
+    EXPECT_TRUE(solver.pv.empty());
+    board.pop();
+    solver.set_max_search_node(100000);
+    ASSERT_TRUE(solver.search(board));
+    EXPECT_EQ(line, solver.pv);
+}
+
+TEST(TestDfPn, unknown_defense_mating_line) {
+    initTable();
+    Position::initZobrist();
+    const auto check_line = [](const char* sfen, uint32_t nodes, int draw_ply, const char* expected) {
+        __Board board(sfen);
+        const auto original = board.toSFEN();
+        OslDfPn solver(1600, nodes, draw_ply);
+        solver.set_hash(4);
+        ASSERT_FALSE(solver.dfpn_andnode(board.pos));
+        ASSERT_EQ(OslDfPn::Unknown, solver.get_result());
+        const auto searched = solver.searchedNode;
+        std::vector<u32> pv;
+        solver.get_pv(board.pos, pv);
+        ASSERT_EQ(expected, join_pv_usi(pv));
+        EXPECT_EQ(static_cast<int>(pv.size()), solver.pv_depth(board.pos, false));
+        EXPECT_EQ(original, board.toSFEN());
+        EXPECT_EQ(OslDfPn::Unknown, solver.get_result());
+        EXPECT_EQ(searched, solver.searchedNode);
+        for (const auto move : pv) {
+            ASSERT_TRUE(board.moveIsLegal(move));
+            board.push(move);
+        }
+        EXPECT_TRUE(board.inCheck());
+        EXPECT_TRUE(board.is_game_over());
+    };
+
+    check_line("ln1g4l/3k2+R2/3ppN2b/p1ps1G2p/4n4/1PP6/P1NPPS2P/1pGS1G3/L3KP2L w RBSP4p 86",
+        100, 256, "6a5b 3b5b 6b5b R*7b R*6b G*5a 5b4b S*3c");
+    check_line("4k3R/9/9/9/9/9/9/9/4K4 w R2B4G4S4N4L18P 2",
+        1500, 7, "5a5b R*5d 5b6b 1a1b+ 6b6a G*6b");
+}
+
+TEST(TestDfPn, no_mate_pv_depth) {
+    initTable();
+    Position::initZobrist();
+    OslDfPn solver(10, 100000, 256);
+    solver.set_hash(1);
+    __Board start;
+    ASSERT_FALSE(solver.dfpn(start.pos));
+    ASSERT_EQ(OslDfPn::NoMate, solver.get_result());
+    EXPECT_EQ(-1, solver.pv_depth(start.pos, true));
+    std::vector<u32> pv;
+    solver.get_pv(start.pos, pv);
+    EXPECT_TRUE(pv.empty());
+
+    __Board escape("4k4/4R4/9/9/9/9/9/9/4K4 w - 2");
+    solver.set_max_search_node(0);
+    ASSERT_FALSE(solver.dfpn_andnode(escape.pos));
+    ASSERT_EQ(OslDfPn::Unknown, solver.get_result());
+    EXPECT_EQ(-1, solver.pv_depth(escape.pos, false));
+    solver.get_pv(escape.pos, pv);
+    EXPECT_TRUE(pv.empty());
+
+    solver.set_max_search_node(100000);
+    ASSERT_FALSE(solver.dfpn_andnode(escape.pos));
+    ASSERT_EQ(OslDfPn::NoMate, solver.get_result());
+    EXPECT_EQ(-1, solver.pv_depth(escape.pos, false));
+    solver.get_pv(escape.pos, pv);
+    EXPECT_TRUE(pv.empty());
 }
 
 TEST(TestDfPn, mate3) {

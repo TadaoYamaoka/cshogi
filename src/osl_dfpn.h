@@ -1,7 +1,6 @@
 ﻿#pragma once
 
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <vector>
 
@@ -17,7 +16,6 @@ namespace ns_dfpn {
         static constexpr uint32_t NO_CHECK_MATE_PROOF = PROOF_MAX - 1;
         static constexpr uint32_t PAWN_CHECK_MATE_PROOF = PROOF_MAX - 2;
         static constexpr uint32_t LOOP_DETECTION_PROOF = PROOF_MAX - 3;
-        static constexpr uint32_t ATTACK_BACK_PROOF = PROOF_MAX - 4;
         static constexpr uint32_t DISPROOF_LIMIT = DISPROOF_MAX - 3;
         static constexpr uint32_t PROOF_LIMIT = PROOF_MAX - 5;
 
@@ -44,8 +42,8 @@ namespace ns_dfpn {
 
     struct ProbeRecord {
         ProofDisproof proof_disproof;
-        Move best_move;
-        Move last_move;
+        Move best_move = Move::moveNone();
+        Move last_move = Move::moveNone();
         Square last_to = SquareNum;
         Hand black_stand = Hand(0);
         Hand white_stand = Hand(0);
@@ -105,6 +103,8 @@ private:
     std::unique_ptr<Impl> impl_;
     Result result_ = Unknown;
 
+    void reset_search_state();
+    bool begin_search(const Position& pos, bool is_or_node);
     void reset_config_from(const OslDfPn& other);
 };
 

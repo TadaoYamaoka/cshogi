@@ -1713,7 +1713,7 @@ cdef extern from "cshogi.h":
         vector[unsigned int] pv
         void set_draw_ply(const int draw_ply)
         void set_maxdepth(const int depth)
-        void set_max_search_node(int max_search_node)
+        void set_max_search_node(unsigned int max_search_node)
         unsigned int get_searched_node()
         int get_result()
 
@@ -1730,7 +1730,7 @@ cdef extern from "cshogi.h":
         vector[unsigned int] pv
         void set_draw_ply(const int draw_ply)
         void set_maxdepth(const int depth)
-        void set_max_search_node(int max_search_node)
+        void set_max_search_node(unsigned int max_search_node)
         unsigned long long get_searched_node()
         int get_result()
 
@@ -1823,10 +1823,10 @@ cdef class DfPn:
         """
         self.__dfpn.set_maxdepth(max_depth)
 
-    def set_max_search_node(self, int max_search_node):
+    def set_max_search_node(self, unsigned int max_search_node):
         """Sets the maximum number of search nodes.
 
-        :param max_search_node: Maximum number of search nodes.
+        :param max_search_node: Maximum number of search nodes (0 to 4294967295).
         :type max_search_node: int
         """
         self.__dfpn.set_max_search_node(max_search_node)
@@ -1971,10 +1971,10 @@ cdef class OslDfPn:
         """
         self.__dfpn.set_maxdepth(max_depth)
 
-    def set_max_search_node(self, int max_search_node):
+    def set_max_search_node(self, unsigned int max_search_node):
         """Sets the maximum number of search nodes.
 
-        :param max_search_node: Maximum number of search nodes.
+        :param max_search_node: Maximum number of search nodes (0 to 4294967295).
         :type max_search_node: int
         """
         self.__dfpn.set_max_search_node(max_search_node)
