@@ -3012,7 +3012,7 @@ void Position::toPackedSfen(u8* data) const {
 }
 
 bool Position::isOK() const {
-    static Key prevKey;
+    static thread_local Key prevKey;
     const bool debugAll = true;
 
     const bool debugBitboards    = debugAll || false;

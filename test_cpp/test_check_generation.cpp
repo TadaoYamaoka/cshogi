@@ -235,3 +235,23 @@ TEST(TestCheckGeneration, CheckEvasions) {
     initTable();
     check_cases(std::begin(check_evasion_cases), std::end(check_evasion_cases), true);
 }
+
+TEST(TestCheckGeneration, OslmateEscapeOrder) {
+    initTable();
+    for (const char* sfen : {
+        "4k4/9/9/9/4R4/9/9/9/4K4 w gs 1",
+        "4k4/9/9/9/4r4/9/9/9/4K4 b GS 1"
+    }) {
+        const Position pos(sfen);
+        std::array<ExtMove, MaxLegalMoves> full, split;
+        const auto end = generateOslmateEscapeMoves(full.data(), pos, false);
+        const auto blocks = generateOslmateEscapeNonblockMoves(split.data(), pos);
+        const auto split_end = generateOslmateEscapeBlockMoves(blocks, pos);
+        ASSERT_NE(split.data(), blocks);
+        ASSERT_NE(blocks, split_end);
+        ASSERT_EQ(end - full.data(), split_end - split.data());
+        for (auto it = full.data(); it != end; ++it) {
+            EXPECT_EQ(it->move, split[it - full.data()].move);
+        }
+    }
+}

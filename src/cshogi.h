@@ -960,11 +960,14 @@ public:
         return *this;
     }
     __OslDfPn(const int max_depth, const uint32_t max_search_node, const int draw_ply) : dfpn(max_depth, max_search_node, draw_ply) {}
+    // 探索開始時に前回の読み筋を破棄し、get_pv() で明示的に復元する。
     bool search(__Board& board) {
-        return finish_search(board, dfpn.dfpn(board.pos));
+        pv.clear();
+        return dfpn.dfpn(board.pos);
     }
     bool search_andnode(__Board& board) {
-        return finish_search(board, dfpn.dfpn_andnode(board.pos));
+        pv.clear();
+        return dfpn.dfpn_andnode(board.pos);
     }
     void stop(bool is_stop) {
         dfpn.dfpn_stop(is_stop);
@@ -999,16 +1002,6 @@ public:
 
     std::vector<u32> pv;
 private:
-    bool finish_search(__Board& board, const bool found) {
-        if (found) {
-            get_pv(board);
-        }
-        else {
-            pv.clear();
-        }
-        return found;
-    }
-
     OslDfPn dfpn;
 };
 

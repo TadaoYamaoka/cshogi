@@ -1012,6 +1012,7 @@ TEST(TestDfPn, osl_capacity_limits) {
     __OslDfPn solver(std::numeric_limits<int>::max(), 100000, 3);
     solver.set_hash(0);
     ASSERT_TRUE(solver.search(board));
+    solver.get_pv(board);
     const auto line = solver.pv;
     ASSERT_EQ(3u, line.size());
 
@@ -1021,6 +1022,8 @@ TEST(TestDfPn, osl_capacity_limits) {
     EXPECT_EQ(OslDfPn::Mate, solver.get_result());
     EXPECT_EQ(line, solver.pv);
     ASSERT_TRUE(solver.search(board));
+    EXPECT_TRUE(solver.pv.empty());
+    solver.get_pv(board);
     EXPECT_EQ(line, solver.pv);
 
     solver.set_draw_ply(0);
@@ -1036,6 +1039,7 @@ TEST(TestDfPn, reset_search_state) {
     __OslDfPn source(10, 100000, 256);
     source.set_hash(1);
     ASSERT_TRUE(source.search(board));
+    source.get_pv(board);
     const auto line = source.pv;
     ASSERT_EQ(7u, line.size());
 
@@ -1050,6 +1054,7 @@ TEST(TestDfPn, reset_search_state) {
     __OslDfPn copy(source);
     expect_reset(copy);
     ASSERT_TRUE(copy.search(board));
+    copy.get_pv(board);
     EXPECT_EQ(line, copy.pv);
     copy = source;
     expect_reset(copy);
@@ -1061,6 +1066,7 @@ TEST(TestDfPn, reset_search_state) {
     source.set_hash(2);
     expect_reset(source);
     ASSERT_TRUE(source.search(board));
+    source.get_pv(board);
     EXPECT_EQ(line, source.pv);
 }
 
@@ -1072,6 +1078,7 @@ TEST(TestDfPn, pv_prefix_at_depth_limit) {
     __OslDfPn solver(11, 10000, 256);
     solver.set_hash(4);
     ASSERT_TRUE(solver.search(board));
+    solver.get_pv(board);
     const auto full = solver.pv;
     ASSERT_EQ(11u, full.size());
     for (int depth : { 10, 9 }) {
@@ -1079,7 +1086,7 @@ TEST(TestDfPn, pv_prefix_at_depth_limit) {
         solver.set_maxdepth(depth);
         ASSERT_TRUE(solver.search(board));
         const std::vector<u32> prefix(full.begin(), full.begin() + depth);
-        EXPECT_EQ(prefix, solver.pv);
+        EXPECT_TRUE(solver.pv.empty());
         solver.get_pv(board);
         EXPECT_EQ(prefix, solver.pv);
         EXPECT_EQ(original, board.toSFEN());
@@ -1127,13 +1134,14 @@ TEST(TestDfPn, pv_switch_root) {
     __OslDfPn solver(10, 100000, 256);
     solver.set_hash(1);
     ASSERT_TRUE(solver.search(board));
+    solver.get_pv(board);
     const auto line = solver.pv;
     ASSERT_EQ(3u, line.size());
     board.push(line.front());
     const auto before = board.toSFEN();
     const std::vector<u32> replies(line.begin() + 1, line.end());
     ASSERT_TRUE(solver.search_andnode(board));
-    EXPECT_EQ(replies, solver.pv);
+    EXPECT_TRUE(solver.pv.empty());
     solver.get_pv(board);
     EXPECT_EQ(replies, solver.pv);
     EXPECT_EQ(before, board.toSFEN());
@@ -1150,6 +1158,7 @@ TEST(TestDfPn, pv_switch_root) {
     board.pop();
     solver.set_max_search_node(100000);
     ASSERT_TRUE(solver.search(board));
+    solver.get_pv(board);
     EXPECT_EQ(line, solver.pv);
 }
 
@@ -1303,6 +1312,7 @@ TEST(TestDfPn, mate9_2) {
     auto ret = dfpn.search(board);
     EXPECT_TRUE(ret);
 
+    dfpn.get_pv(board);
     expect_checkmate_pv(board, dfpn.pv);
 }
 
@@ -1363,6 +1373,7 @@ TEST(TestDfPn, osl_no_king) {
     auto ret = dfpn.search(board);
     EXPECT_TRUE(ret);
 
+    dfpn.get_pv(board);
     expect_checkmate_pv(board, dfpn.pv);
 }
 

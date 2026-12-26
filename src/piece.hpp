@@ -41,6 +41,10 @@ enum PieceType {
 };
 OverloadEnumOperators(PieceType);
 
+inline PieceType unpromote_piece_type(const PieceType pt) {
+    return pt >= ProPawn && pt <= Dragon ? static_cast<PieceType>(pt - PTPromote) : pt;
+}
+
 enum Piece {
     // B* に 16 を加算することで、W* を表す。
     // Promoted を加算することで、成りを表す。

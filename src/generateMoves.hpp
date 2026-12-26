@@ -22,6 +22,7 @@
 #ifndef APERY_GENERATEMOVES_HPP
 #define APERY_GENERATEMOVES_HPP
 
+#include <utility>
 #include "common.hpp"
 #include "piece.hpp"
 #include "move.hpp"
@@ -42,8 +43,6 @@ enum MoveType {
     PseudoLegal,        // 玉の移動による自殺手と、pinされている駒の移動による自殺手を削除しない
     Check,              // 王手をかける手
     CheckAll,           // Check + 歩, 飛, 角 の不成、香の二段目の不成
-    CheckAllOslmate,    // CheckAll を oslmate の生成フェーズ順に並べた別実装
-    CheckAllOslmateFixedRaw, // FixedDepthSearcher 用。OSL AddEffectWithEffect の生順に合わせる
     MoveTypeNone
 };
 
@@ -62,10 +61,32 @@ ExtMove* generateKingEvasions(ExtMove* moveList, const Position& pos);
 // 単王手の局面で、王手駒を指定する。
 ExtMove* generateNonKingEvasions(ExtMove* moveList, const Position& pos, Square checker);
 
-// OSLmate DFPN escape generation equivalent.
-ExtMove* generateOslmateEscapeMoves(ExtMove* moveList, const Position& pos, bool cheapOnly, bool sortMoves = true);
-ExtMove* generateOslmateCheapKingEscapeMoves(ExtMove* moveList, const Position& pos, bool sortMoves = true);
-ExtMove* generateOslmateEscapeNonblockMoves(ExtMove* moveList, const Position& pos, bool sortMoves = true);
+constexpr int kOslPieceCount = 40;
+
+// OSL piece numbers in [first, second).
+inline std::pair<int, int> osl_piece_number_range(const PieceType ptype) {
+    switch (unpromote_piece_type(ptype)) {
+    case Pawn: return { 0, 18 };
+    case Knight: return { 18, 22 };
+    case Silver: return { 22, 26 };
+    case Gold: return { 26, 30 };
+    case King: return { 30, 32 };
+    case Lance: return { 32, 36 };
+    case Bishop: return { 36, 38 };
+    case Rook: return { 38, kOslPieceCount };
+    default: return { 0, 0 };
+    }
+}
+
+inline int osl_piece_number_group_key(const PieceType pt) {
+    const auto range = osl_piece_number_range(pt);
+    return range.second == 0 ? 128 : range.first;
+}
+
+// OSLmate の応手を生成順で返す。全幅では王手駒の捕獲、玉の移動、合駒の順。
+ExtMove* generateOslmateEscapeMoves(ExtMove* moveList, const Position& pos, bool cheapOnly);
+ExtMove* generateOslmateEscapeNonblockMoves(ExtMove* moveList, const Position& pos);
+ExtMove* generateOslmateEscapeBlockMoves(ExtMove* moveList, const Position& pos);
 
 template <MoveType MT>
 class MoveList {

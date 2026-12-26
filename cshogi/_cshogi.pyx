@@ -1722,8 +1722,8 @@ cdef extern from "cshogi.h":
     cdef cppclass __OslDfPn:
         __OslDfPn() except +
         __OslDfPn(const int max_depth, const unsigned int max_search_node, const int draw_ply) except +
-        bool search(__Board& board)
-        bool search_andnode(__Board& board)
+        bool search(__Board& board) nogil
+        bool search_andnode(__Board& board) nogil
         void stop(const bool stop)
         int get_move(__Board& board)
         void get_pv(__Board& board)
@@ -1912,7 +1912,10 @@ cdef class OslDfPn:
         :return: True if checkmate is found, False otherwise.
         :rtype: bool
         """
-        return self.__dfpn.search(board.__board)
+        cdef bool found
+        with nogil:
+            found = self.__dfpn.search(board.__board)
+        return found
 
     def search_andnode(self, Board board):
         """Perform a checkmate search at the AND node.
@@ -1922,10 +1925,14 @@ cdef class OslDfPn:
         :return: True if checkmate is found, False otherwise.
         :rtype: bool
         """
-        return self.__dfpn.search_andnode(board.__board)
+        cdef bool found
+        with nogil:
+            found = self.__dfpn.search_andnode(board.__board)
+        return found
 
     def stop(self, bool stop):
-        """Stop the search.
+        """Stop the search. Only stop() may be called from another thread
+        while the solver and board are in use.
 
         :param stop: Flag to stop the search.
         :type stop: bool

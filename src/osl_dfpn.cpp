@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <fstream>
 #include <forward_list>
@@ -127,18 +128,14 @@ namespace {
     class FixedMoveVector {
     public:
         using iterator = Move*;
-        using const_iterator = const Move*;
 
         bool empty() const { return size_ == 0; }
         size_t size() const { return size_; }
 
         iterator begin() { return moves_.data(); }
         iterator end() { return moves_.data() + size_; }
-        const_iterator begin() const { return moves_.data(); }
-        const_iterator end() const { return moves_.data() + size_; }
 
         Move& operator[](const size_t index) { return moves_[index]; }
-        const Move& operator[](const size_t index) const { return moves_[index]; }
 
         void push_back(const Move move) {
             assert(size_ < Capacity);
@@ -250,18 +247,6 @@ namespace {
         const OslHashKey128Layout& key = osl_hash_seed_direct(square_index, ptypeo_index);
         board64 -= key.board64;
         board32 -= key.board32;
-    }
-
-    PieceType unpromote_piece_type(const PieceType piece_type) {
-        switch (piece_type) {
-        case ProPawn: return Pawn;
-        case ProLance: return Lance;
-        case ProKnight: return Knight;
-        case ProSilver: return Silver;
-        case Horse: return Bishop;
-        case Dragon: return Rook;
-        default: return piece_type;
-        }
     }
 
     template <typename Callback>
@@ -427,6 +412,7 @@ namespace {
         Move best_reply;
         Move last_move;
         Hand proof_pieces;
+        uint32_t proof_plies;
         ProofPiecesType proof_pieces_type;
         uint32_t node_count;
         uint32_t min_pdp;
@@ -450,6 +436,7 @@ namespace {
         uint8_t liberty_candidate = 0;
         uint8_t move_candidate2 = 0;
         uint8_t liberty_count = 0;
+        uint8_t edge_liberty = 0;
 
         uint16_t liberty_drop_mask() const {
             return static_cast<uint16_t>(drop_candidate) | (static_cast<uint16_t>(liberty) << 8);
@@ -485,7 +472,6 @@ namespace {
         const OslPieceNumberState* current_piece_numbers,
         MoveContainer& moves);
     bool unpromoted_piece_has_effect_to_king(const Position& pos, Move move, Color attacker);
-    bool osl_pin_or_open_shadow(const Position& pos, Color attacker, Square blocker);
     Hand hand_max(const Hand& lhs, const Hand& rhs);
     void add_monopolized_pieces(const Hand& them, const Hand& max, Hand& out);
     bool has_unblockable_effect_to_king(PieceType piece_type, Color attack_color, Square from, Square king);
@@ -615,7 +601,18 @@ namespace {
         }
 
         std::array<ExtMove, kMoveBufferSize> buffer;
-        ExtMove* last = generateOslmateEscapeNonblockMoves(buffer.data(), pos, false);
+        const ExtMove* last = generateOslmateEscapeNonblockMoves(buffer.data(), pos);
+        const int nonblock_moves = static_cast<int>(last - buffer.data());
+        // 玉以外で王手駒を取る手は玉の移動より先に生成される。
+        if (nonblock_moves > 3 && buffer[0].move.pieceTypeFrom() != King) {
+            return false;
+        }
+        const bool cut_candidate =
+            nonblock_moves - ((pos.hand(attack_color).exists<HGold>() || pos.hand(attack_color).exists<HSilver>()) ? 1 : 0) > 4;
+        if (cut_candidate) {
+            return false;
+        }
+
         FixedMoveVector<kCheckOrEscapeMoveCapacity> moves;
         FixedMoveVector<kCheckOrEscapeMoveCapacity> blocking_moves;
         size_t pending_count = 0;
@@ -626,27 +623,15 @@ namespace {
         const bool blockable_check = checker != SquareNum
             && !has_unblockable_effect_to_king(pieceToPieceType(pos.piece(checker)), attack_color, checker, defense_king);
 
-        // 生成順（玉以外で王手駒を取る手、玉の移動）を維持する。
-        bool has_capture = false;
-        for (ExtMove* it = buffer.data(); it != last; ++it) {
-            const Move move = it->move;
-            moves.push_back(move);
-            if (move.pieceTypeFrom() != King) {
-                has_capture = true;
-            }
+        for (const ExtMove* it = buffer.data(); it != last; ++it) {
+            moves.push_back(it->move);
         }
         reorder_osl_numbered_escape_target_moves(current_piece_numbers, moves);
-        const int nonblock_moves = static_cast<int>(moves.size());
 
         const auto collect_blocking_moves = [&]() {
-            ExtMove* full_last = generateOslmateEscapeMoves(buffer.data(), pos, false, false);
-            for (ExtMove* it = buffer.data(); it != full_last; ++it) {
-                const Move move = it->move;
-                const bool is_king_move = !move.isDrop() && move.pieceTypeFrom() == King;
-                if (is_king_move || move.to() == checker) {
-                    continue;
-                }
-                blocking_moves.push_back(move);
+            const ExtMove* block_last = generateOslmateEscapeBlockMoves(buffer.data(), pos);
+            for (const ExtMove* it = buffer.data(); it != block_last; ++it) {
+                blocking_moves.push_back(it->move);
             }
             reorder_osl_numbered_escape_target_moves(current_piece_numbers, blocking_moves);
         };
@@ -657,8 +642,7 @@ namespace {
             for (const Move move : blocking_moves) {
                 const bool priority = move.isDrop()
                     ? effect_has_at(pos, defense_color, move.to())
-                    : (std::abs(static_cast<int>(makeFile(move.from())) - static_cast<int>(makeFile(defense_king))) <= 1
-                        && std::abs(static_cast<int>(makeRank(move.from())) - static_cast<int>(makeRank(defense_king))) <= 1)
+                    : kingAttack(defense_king).isSet(move.from())
                         || has_multiple_effect_at(pos, defense_color, move.to());
                 if (priority) {
                     moves.push_back(move);
@@ -679,16 +663,7 @@ namespace {
             return true;
         }
 
-        if (has_capture && nonblock_moves > 3) {
-            return false;
-        }
-
-        const bool cut_candidate =
-            nonblock_moves - ((pos.hand(attack_color).exists<HGold>() || pos.hand(attack_color).exists<HSilver>()) ? 1 : 0) > 4;
-        if (cut_candidate) {
-            return false;
-        }
-
+        const CheckInfo ci(pos);
         Hand aggregate(0);
         size_t move_index = 0;
         bool added_blocking_moves = false;
@@ -697,7 +672,7 @@ namespace {
             while (move_index < moves.size()) {
                 const Move move = moves[move_index++];
                 StateInfo st;
-                pos.doMove(move, st);
+                pos.doMove(move, st, ci, pos.moveGivesCheck(move, ci));
 
                 const Move mate = immediate_mate_move_in_1_osl(pos, current_piece_numbers);
                 pos.undoMove(move);
@@ -744,32 +719,10 @@ namespace {
             return false;
         }
 
-        const Bitboard effect_at_sq = effect_set_at(pos, attack_color, sq);
         const Bitboard effect_at_up = effect_set_at(pos, attack_color, *up);
-        Bitboard shared_long = effect_at_sq & effect_at_up;
-        shared_long &= pos.bbOf(attack_color);
-        shared_long &= pos.bbOf(Lance);
-        bool has_vertical_pin = shared_long.isAny();
-
-        if (!has_vertical_pin) {
-            Bitboard rooks = effect_at_sq & effect_at_up;
-            rooks &= pos.bbOf(attack_color);
-            rooks &= pos.bbOf(Rook, Dragon);
-            while (rooks.isAny()) {
-                const Square from = rooks.firstOneFromSQ11();
-                if (makeFile(from) != makeFile(sq)) {
-                    continue;
-                }
-                const int rank_delta = static_cast<int>(makeRank(from)) - static_cast<int>(makeRank(sq));
-                if ((attack_color == Black && rank_delta > 0)
-                    || (attack_color == White && rank_delta < 0)) {
-                    has_vertical_pin = true;
-                    break;
-                }
-            }
-            if (!has_vertical_pin) {
-                return false;
-            }
+        const Bitboard sliders = effect_at_up & pos.bbOf(Lance, Rook, Dragon);
+        if (!sliders.andIsAny(lanceAttackToEdge(oppositeColor(attack_color), sq))) {
+            return false;
         }
 
         Square scan = *up;
@@ -804,21 +757,10 @@ namespace {
         }
 
         const Bitboard effect_at_up = effect_set_at(pos, attack_color, *up);
-        const Bitboard effect_at_sq = effect_set_at(pos, attack_color, sq);
-        Bitboard bishops = effect_at_up & effect_at_sq;
-        bishops &= pos.bbOf(attack_color);
-        bishops &= pos.bbOf(Bishop, Horse);
+        Bitboard bishops = effect_at_up & pos.bbOf(Bishop, Horse);
         while (bishops.isAny()) {
             const Square from = bishops.firstOneFromSQ11();
-            const int file_delta = static_cast<int>(makeFile(from)) - static_cast<int>(makeFile(*up));
-            const int rank_delta = static_cast<int>(makeRank(from)) - static_cast<int>(makeRank(*up));
-            const int file_step = file_delta == 0 ? 0 : (file_delta > 0 ? 1 : -1);
-            const int rank_step = rank_delta == 0 ? 0 : (rank_delta > 0 ? 1 : -1);
-            if (std::abs(file_delta) != std::abs(rank_delta)) {
-                continue;
-            }
-            const auto next_on_line = offset_square(*up, file_step, rank_step);
-            if (!next_on_line || *next_on_line != sq) {
+            if (!betweenBB(from, *up).isSet(sq)) {
                 continue;
             }
             if (effect_at_up.popCount() == 1) {
@@ -828,7 +770,9 @@ namespace {
             if (up_piece != Empty) {
                 return false;
             }
-            const auto behind = offset_square(*up, -file_step, -rank_step);
+            const auto behind = offset_square(*up,
+                static_cast<int>(makeFile(*up)) - static_cast<int>(makeFile(sq)),
+                static_cast<int>(makeRank(*up)) - static_cast<int>(makeRank(sq)));
             if (!behind) {
                 continue;
             }
@@ -847,11 +791,12 @@ namespace {
             return Move::moveNone();
         }
 
-        const Color defense_color = oppositeColor(attack_color);
-        const Bitboard pinned_attack = pinned_pieces_of(pos, attack_color);
-        const Bitboard pinned_defense = pinned_pieces_of(pos, defense_color);
         const bool can_drop_knight = pos.hand(attack_color).exists<HKnight>() != 0;
-
+        const Bitboard knights = pos.bbOf(Knight, attack_color);
+        if (!can_drop_knight && !knights.isAny()) {
+            return Move::moveNone();
+        }
+        const Color defense_color = oppositeColor(attack_color);
         static constexpr std::array<std::pair<int, int>, 2> kOslKnightOrder = { {
             { 1, 2 }, { -1, 2 }
         } };
@@ -870,33 +815,24 @@ namespace {
             if (target_piece != Empty && pieceToColor(target_piece) == attack_color) {
                 continue;
             }
-            Bitboard defense_effect = effect_set_at(pos, defense_color, *to);
-            defense_effect &= ~pinned_defense;
-            if (defense_effect.isAny()) {
+            Bitboard knight_attackers = knightAttack(defense_color, *to) & knights;
+            if (knight_attackers.isAny()) {
+                knight_attackers &= ~pinned_pieces_of(pos, attack_color);
+            }
+            if (!knight_attackers.isAny() && !(can_drop_knight && target_piece == Empty)) {
                 continue;
             }
-
-            Bitboard knight_attackers = effect_set_at(pos, attack_color, *to);
-            knight_attackers &= pos.bbOf(Knight, attack_color);
-            knight_attackers &= ~pinned_attack;
-            if (knight_attackers.isAny()) {
-                const Square from = knight_attackers.firstOneFromSQ11();
-                const Move move = makeCaptureMove(Knight, from, *to, pos);
-                if (immediate_knight_blocking_vertical_attack(pos, attack_color, *to)
-                    || immediate_knight_blocking_diagonal_attack(pos, attack_color, target_king, king8_info, *to)) {
-                    continue;
-                }
-                return move;
+            const Bitboard defense_effect = effect_set_at(pos, defense_color, *to);
+            if (defense_effect.isAny() && (defense_effect & ~pinned_pieces_of(pos, defense_color)).isAny()) {
+                continue;
             }
-
-            if (can_drop_knight && target_piece == Empty) {
-                const Move move = makeDropMove(Knight, *to);
-                if (immediate_knight_blocking_vertical_attack(pos, attack_color, *to)
-                    || immediate_knight_blocking_diagonal_attack(pos, attack_color, target_king, king8_info, *to)) {
-                    continue;
-                }
-                return move;
+            if (immediate_knight_blocking_vertical_attack(pos, attack_color, *to)
+                || immediate_knight_blocking_diagonal_attack(pos, attack_color, target_king, king8_info, *to)) {
+                continue;
             }
+            return knight_attackers.isAny()
+                ? makeCaptureMove(Knight, knight_attackers.firstOneFromSQ11(), *to, pos)
+                : makeDropMove(Knight, *to);
         }
 
         return Move::moveNone();
@@ -904,14 +840,17 @@ namespace {
 
     Move immediate_mate_move_by_osl_drop_candidates(Position& pos, const Color attack_color,
         const Square target_king, const King8RuntimeInfo& king8_info) {
+        if (!king8_info.drop_candidate) {
+            return Move::moveNone();
+        }
         for (const PieceType piece_type : kStandPieceTypes) {
-            if (!pos.hand(attack_color).exists(pieceTypeToHandPiece(piece_type))) {
+            // 打ち歩詰めは除外し、桂打ちは専用の判定で調べる。
+            if (piece_type == Pawn || piece_type == Knight
+                || !pos.hand(attack_color).exists(pieceTypeToHandPiece(piece_type))) {
                 continue;
             }
-            for (int dir_index = 0; dir_index < 8; ++dir_index) {
-                if ((king8_info.drop_candidate & static_cast<uint8_t>(1u << dir_index)) == 0) {
-                    continue;
-                }
+            for (unsigned bits = king8_info.drop_candidate; bits; bits &= bits - 1) {
+                const int dir_index = firstOneFromLSB(bits);
                 if (!immediate_can_checkmate_drop_ptype(piece_type, dir_index, king8_info.liberty)) {
                     continue;
                 }
@@ -1214,6 +1153,8 @@ namespace {
         std::array<Hand, ColorNum> stands{ Hand(0), Hand(0) };
         Hand proof_pieces = Hand(0);
         Hand proof_pieces_candidate = Hand(0);
+        // 詰みの証明に必要な手数の上界。受け方では解決済みの応手の最大値を保持する。
+        uint32_t proof_plies = 0;
         uint64_t solved = 0;
         uint64_t dag_moves = 0;
         uint32_t node_count = 0;
@@ -1234,6 +1175,7 @@ namespace {
             best_move = src.best_move;
             proof_pieces = src.proof_pieces;
             proof_pieces_candidate = src.proof_pieces_candidate;
+            proof_plies = src.proof_plies;
             node_count = 1;
             min_pdp = src.min_pdp;
             last_move = Move::moveNone();
@@ -1278,6 +1220,7 @@ namespace {
         child.last_move = record.last_move;
         child.proof_pieces_type = record.proof_pieces_set;
         child.proof_pieces = record.proof_pieces;
+        child.proof_plies = record.proof_plies;
         child.node_count = record.node_count;
         child.proof_pieces_candidate = record.proof_pieces_candidate;
         child.solved = record.solved;
@@ -1295,6 +1238,7 @@ namespace {
         record.last_move = child.last_move;
         record.proof_pieces_set = child.proof_pieces_type;
         record.proof_pieces = child.proof_pieces;
+        record.proof_plies = child.proof_plies;
         record.node_count = child.node_count;
         record.proof_pieces_candidate = child.proof_pieces_candidate;
         record.solved = child.solved;
@@ -1369,7 +1313,7 @@ namespace {
         }
 
         DfpnRecord probe(const OslmateBoardKey& keys, const std::array<Hand, ColorNum>& stands,
-            const Color attack_color) const {
+            const Color attack_color, const int64_t remaining = INT_MAX) const {
             DfpnRecord result(stands);
             const auto it = table_.find(keys);
             if (it == table_.end()) {
@@ -1382,6 +1326,11 @@ namespace {
             uint32_t disproof_hint = 1;
 
             for (const DfpnRecord& record : it->second) {
+                // 同一局面でも別の手順で深く到達すると、詰みや一部の応手の証明が
+                // 手数上限に収まらない。持ち駒の優越による再利用にも同じ制約を課す。
+                if (record.proof_plies > remaining && !record.proof_disproof.isCheckmateFail()) {
+                    continue;
+                }
                 const bool same = same_stands(record, stands);
                 if (same) {
                     result = record;
@@ -1515,7 +1464,7 @@ namespace {
             }
             total_size_ -= std::min(total_size_, removed);
             gc_threshold_ += 15;
-            static double memory_limit = 0.75;
+            static thread_local double memory_limit = 0.75;
             const double memory = osl_memory_use_ratio();
             if (memory > memory_limit) {
                 growth_limit_ -= growth_limit_ / 8;
@@ -1641,7 +1590,7 @@ namespace {
             }
             total_size_ -= removed;
             gc_threshold_ += 15;
-            static double memory_threshold = 0.8;
+            static thread_local double memory_threshold = 0.8;
             const double memory = osl_memory_use_ratio();
             if (memory > memory_threshold) {
                 gc_threshold_ += 15;
@@ -1707,10 +1656,15 @@ namespace {
         }
     }
 
-    Square update_delayed_to(const Position& pos, const std::vector<Move>& move_history, DfpnRecord& record) {
+    Square update_delayed_to(const Position& pos, const std::vector<Move>& move_history, DfpnRecord& record,
+        Optional<bool>* simulation_suitable = nullptr) {
         const Square king = pos.kingSquare(pos.turn());
         if (record.last_to == SquareNum) {
-            record.last_to = grand_parent_simulation_suitable(move_history) ? move_history.back().to() : king;
+            const bool suitable = grand_parent_simulation_suitable(move_history);
+            if (simulation_suitable) {
+                *simulation_suitable = suitable;
+            }
+            record.last_to = suitable ? move_history.back().to() : king;
         }
         return record.last_to == king ? SquareNum : record.last_to;
     }
@@ -1728,6 +1682,9 @@ namespace {
         }
         if (path_record->visiting) {
             return true;
+        }
+        if (path_record->twin_paths.empty()) {
+            return false;
         }
         PathEncoding child_path = current_path;
         child_path.pushMove(move);
@@ -1788,6 +1745,7 @@ namespace {
 
     inline void set_checkmate_child_in_defense(DfpnRecord& record, const ChildState& child, const size_t index) {
         record.solved |= child_bit(index);
+        record.proof_plies = std::max(record.proof_plies, child.proof_plies + 1);
         record.min_pdp = std::min(record.min_pdp, child.pdp.disproof);
         assert(child.proof_pieces_type == ProofPiecesType::Proof);
         record.proof_pieces_candidate = hand_max(record.proof_pieces_candidate, child.proof_pieces);
@@ -1820,36 +1778,22 @@ namespace {
         return makeSquare(static_cast<File>(file), static_cast<Rank>(rank));
     }
 
-    uint8_t popcount8(const uint8_t value) {
-        uint8_t count = 0;
-        for (uint8_t bits = value; bits != 0; bits &= static_cast<uint8_t>(bits - 1)) {
-            ++count;
-        }
-        return count;
-    }
-
-    int lsb_u8(uint8_t value) {
-        int index = 0;
-        while ((value & 1u) == 0) {
-            value >>= 1;
-            ++index;
-        }
-        return index;
-    }
-
     int orient_for_attacker(const Color attacker, const int delta) {
         return attacker == Black ? delta : -delta;
     }
 
     int dir_index_from_delta(const Color attacker, const int file_delta, const int rank_delta) {
-        const int oriented_file_delta = orient_for_attacker(attacker, file_delta);
-        const int oriented_rank_delta = orient_for_attacker(attacker, rank_delta);
-        for (size_t dir = 0; dir < kDirFileDelta.size(); ++dir) {
-            if (kDirFileDelta[dir] == oriented_file_delta && kDirRankDelta[dir] == oriented_rank_delta) {
-                return static_cast<int>(dir);
-            }
+        if (std::abs(file_delta) > 1 || std::abs(rank_delta) > 1) {
+            return -1;
         }
-        return -1;
+        // kDirFileDelta、kDirRankDelta の逆引き。中央は方向なし。
+        static constexpr int directions[3][3] = {
+            { 0,  1, 2 },
+            { 3, -1, 4 },
+            { 5,  6, 7 }
+        };
+        return directions[1 + orient_for_attacker(attacker, rank_delta)]
+                         [1 - orient_for_attacker(attacker, file_delta)];
     }
 
     Optional<Square> king8_square(const Square king, const int dir_index, const Color attack_color) {
@@ -1860,98 +1804,36 @@ namespace {
     }
 
     Bitboard pinned_pieces_of(const Position& pos, const Color pinned_color) {
-        Bitboard result = allZeroBB();
-        const Color attacker = oppositeColor(pinned_color);
-        const Square king_sq = pos.kingSquare(pinned_color);
-        if (!isInSquare(king_sq)) {
-            return result;
-        }
-
-        for (size_t dir = 0; dir < kDirFileDelta.size(); ++dir) {
-            Optional<Square> first = offset_square(
-                king_sq,
-                -kDirFileDelta[dir],
-                -kDirRankDelta[dir]);
-            while (first && pos.piece(*first) == Empty) {
-                first = offset_square(*first, -kDirFileDelta[dir], -kDirRankDelta[dir]);
-            }
-            if (!first) {
-                continue;
-            }
-
-            const Piece first_piece = pos.piece(*first);
-            if (first_piece == Empty || pieceToColor(first_piece) != pinned_color) {
-                continue;
-            }
-
-            Optional<Square> slider = offset_square(*first, -kDirFileDelta[dir], -kDirRankDelta[dir]);
-            while (slider && pos.piece(*slider) == Empty) {
-                slider = offset_square(*slider, -kDirFileDelta[dir], -kDirRankDelta[dir]);
-            }
-            if (!slider) {
-                continue;
-            }
-
-            const Piece slider_piece = pos.piece(*slider);
-            if (slider_piece == Empty || pieceToColor(slider_piece) != attacker) {
-                continue;
-            }
-            const PieceType slider_type = pieceToPieceType(slider_piece);
-            const bool has_long_effect =
-                (slider_type == Lance && lanceAttackToEdge(attacker, *slider).isSet(*first))
-                || ((slider_type == Rook || slider_type == Dragon) && rookAttackToEdge(*slider).isSet(*first))
-                || ((slider_type == Bishop || slider_type == Horse) && bishopAttackToEdge(*slider).isSet(*first));
-            if (has_long_effect) {
-                result.setBit(*first);
-            }
-        }
-        return result;
+        return pinned_color == pos.turn() ? pos.pinnedBB() : pos.discoveredCheckBB<false>();
     }
 
-    bool same_dir_as_king8_index(const Square king, const Square sq, const int dir_index, const Color attack_color) {
-        const Color defense_color = oppositeColor(attack_color);
-        const int file_delta = static_cast<int>(makeFile(sq)) - static_cast<int>(makeFile(king));
-        const int rank_delta = static_cast<int>(makeRank(sq)) - static_cast<int>(makeRank(king));
-        const int step_file = orient_for_attacker(defense_color, file_delta == 0 ? 0 : (file_delta > 0 ? 1 : -1));
-        const int step_rank = orient_for_attacker(defense_color, rank_delta == 0 ? 0 : (rank_delta > 0 ? 1 : -1));
-        return step_file == kDirFileDelta[static_cast<size_t>(dir_index)]
-            && step_rank == kDirRankDelta[static_cast<size_t>(dir_index)];
+    bool immediate_same_king_ray(const Square king, const Square lhs, const Square rhs) {
+        if (lhs == king) {
+            return rhs == king;
+        }
+        const auto direction = Effect8::directions_of(king, lhs);
+        return direction != Effect8::DIRECTIONS_ZERO && direction == Effect8::directions_of(king, rhs);
     }
 
-    bool has_additional_attack_effect_at(const Position& pos, const Color attacker, const Square target) {
-        Bitboard direct = effect_set_at(pos, attacker, target);
-        while (direct.isAny()) {
-            const Square from = direct.firstOneFromSQ11();
-            const PieceType direct_piece_type = pieceToPieceType(pos.piece(from));
-            if (direct_piece_type == Knight) {
-                continue;
-            }
+    inline Bitboard long_attackers_to(const Position& pos, Color attacker, Square target, const Bitboard occupied) {
+        const Bitboard lances = pos.bbOf(Lance) & lanceAttackToEdge(oppositeColor(attacker), target);
+        return pos.bbOf(attacker) & (
+            ((pos.bbOf(Rook, Dragon) | lances) & rookAttack(target, occupied))
+            | (pos.bbOf(Bishop, Horse) & bishopAttack(target, occupied)));
+    }
 
-            const int file_delta = static_cast<int>(makeFile(target)) - static_cast<int>(makeFile(from));
-            const int rank_delta = static_cast<int>(makeRank(target)) - static_cast<int>(makeRank(from));
-            const int file_step = file_delta == 0 ? 0 : (file_delta > 0 ? 1 : -1);
-            const int rank_step = rank_delta == 0 ? 0 : (rank_delta > 0 ? 1 : -1);
-            if (!(file_delta == 0 || rank_delta == 0 || std::abs(file_delta) == std::abs(rank_delta))) {
-                continue;
-            }
-
-            Bitboard occupied_without_direct = pos.occupiedBB();
-            occupied_without_direct.clearBit(from);
-            Optional<Square> scan = offset_square(from, -file_step, -rank_step);
-            while (scan) {
-                const Piece candidate = pos.piece(*scan);
-                if (candidate != Empty) {
-                    return pieceToColor(candidate) == attacker
-                        && Position::attacksFrom(pieceToPieceType(candidate), pieceToColor(candidate), *scan, occupied_without_direct).isSet(target);
-                }
-                scan = offset_square(*scan, -file_step, -rank_step);
-            }
+    bool has_additional_attack_effect_at(const Position& pos, const Color attacker, const Square target, const Bitboard direct) {
+        // 直接の利きが2枚以上なら呼び出し側で判定済み。1枚を外して後ろの利きを調べる。
+        assert(direct.popCount() <= 1);
+        if (!direct.isAny()) {
+            return false;
         }
-        return false;
+        const Bitboard without_direct = ~direct;
+        return long_attackers_to(pos, attacker, target, pos.occupiedBB() & without_direct).andIsAny(without_direct);
     }
 
     bool has_enough_defense_effect(const Position& pos, const Color attack_color, const Square target_king,
-        const Square sq, const Bitboard& pinned_defense, const int dir_index) {
+        const Square sq, const Bitboard& pinned_defense) {
         const Color defense_color = oppositeColor(attack_color);
         Bitboard defenders = effect_set_at(pos, defense_color, sq);
         defenders.clearBit(target_king);
@@ -1965,34 +1847,11 @@ namespace {
 
         while (defenders.isAny()) {
             const Square from = defenders.firstOneFromSQ11();
-            if (same_dir_as_king8_index(target_king, from, dir_index, attack_color)) {
+            if (immediate_same_king_ray(target_king, from, sq)) {
                 return true;
             }
         }
         return false;
-    }
-
-    bool is_long_king_effect_attacker(const Position& pos, const Square king, const Square from) {
-        const PieceType piece_type = pieceToPieceType(pos.piece(from));
-        if (!isSlider(piece_type)) {
-            return false;
-        }
-
-        const int file_delta = static_cast<int>(makeFile(king)) - static_cast<int>(makeFile(from));
-        const int rank_delta = static_cast<int>(makeRank(king)) - static_cast<int>(makeRank(from));
-        if (std::max(std::abs(file_delta), std::abs(rank_delta)) <= 1) {
-            return false;
-        }
-
-        if (piece_type == Lance && file_delta != 0) {
-            return false;
-        }
-
-        if (!(file_delta == 0 || rank_delta == 0 || std::abs(file_delta) == std::abs(rank_delta))) {
-            return false;
-        }
-
-        return true;
     }
 
     King8RuntimeInfo make_king8_runtime_info(const Position& pos, const Color attack_color) {
@@ -2009,44 +1868,37 @@ namespace {
 
             const Piece piece = pos.piece(*sq);
             const bool is_empty = piece == Empty;
-            const bool is_attack_piece = piece != Empty && pieceToColor(piece) == attack_color;
-            const bool attack_has_effect = effect_has_at(pos, attack_color, *sq);
-
-            if (!attack_has_effect) {
-                if (!is_empty && !is_attack_piece) {
-                    continue;
-                }
-                info.liberty |= static_cast<uint8_t>(1u << dir);
-                info.liberty_candidate |= static_cast<uint8_t>(1u << dir);
-                ++info.liberty_count;
-                continue;
+            const bool is_attack_piece = !is_empty && pieceToColor(piece) == attack_color;
+            const uint8_t bit = static_cast<uint8_t>(1u << dir);
+            if (is_empty || is_attack_piece) {
+                info.liberty_candidate |= bit;
             }
-
-            const bool enough_defense = has_enough_defense_effect(pos, attack_color, king, *sq, pinned_defense, static_cast<int>(dir));
-            if (enough_defense) {
+            if (!effect_has_at(pos, attack_color, *sq)) {
                 if (is_empty || is_attack_piece) {
-                    info.liberty_candidate |= static_cast<uint8_t>(1u << dir);
+                    info.liberty |= bit;
+                    if (is_edge_square(*sq)) {
+                        info.edge_liberty |= bit;
+                    }
                 }
                 continue;
             }
-
+            if (is_attack_piece || has_enough_defense_effect(pos, attack_color, king, *sq, pinned_defense)) {
+                continue;
+            }
+            info.move_candidate2 |= bit;
             if (is_empty) {
-                info.drop_candidate |= static_cast<uint8_t>(1u << dir);
-                info.liberty_candidate |= static_cast<uint8_t>(1u << dir);
-                info.move_candidate2 |= static_cast<uint8_t>(1u << dir);
-            }
-            else if (is_attack_piece) {
-                info.liberty_candidate |= static_cast<uint8_t>(1u << dir);
-            }
-            else {
-                info.move_candidate2 |= static_cast<uint8_t>(1u << dir);
+                info.drop_candidate |= bit;
             }
         }
 
+        if (!info.liberty) {
+            return info;
+        }
         Bitboard long_attackers = effect_set_at(pos, attack_color, king);
         while (long_attackers.isAny()) {
             const Square from = long_attackers.firstOneFromSQ11();
-            if (!is_long_king_effect_attacker(pos, king, from)) {
+            // 玉に利く駒のうち、距離が2以上になるのは遠隔駒だけ（桂の距離は1）。
+            if (squareDistance(king, from) <= 1) {
                 continue;
             }
             const int file_delta = static_cast<int>(makeFile(from)) - static_cast<int>(makeFile(king));
@@ -2054,11 +1906,8 @@ namespace {
             const int dir_index = dir_index_from_delta(attack_color,
                 file_delta == 0 ? 0 : (file_delta > 0 ? 1 : -1),
                 rank_delta == 0 ? 0 : (rank_delta > 0 ? 1 : -1));
-            if (dir_index >= 0 && (info.liberty & static_cast<uint8_t>(1u << dir_index)) != 0) {
+            if (dir_index >= 0) {
                 info.liberty &= static_cast<uint8_t>(~(1u << dir_index));
-                if (info.liberty_count > 0) {
-                    --info.liberty_count;
-                }
             }
         }
 
@@ -2073,7 +1922,7 @@ namespace {
             if (!entry.valid || entry.board_key != key || entry.attack_color != attack_color) {
                 entry.valid = true;
                 entry.board_key = key;
-                entry.attack_color = attack_color;
+                entry.attack_color = static_cast<uint8_t>(attack_color);
                 entry.info = make_king8_runtime_info(pos, attack_color);
             }
             return entry.info;
@@ -2082,9 +1931,9 @@ namespace {
     private:
         static constexpr size_t kEntryCount = 4096;
         struct Entry {
-            bool valid = false;
             Key board_key = 0;
-            Color attack_color = Black;
+            uint8_t attack_color = Black;
+            bool valid = false;
             King8RuntimeInfo info{};
         };
 
@@ -2103,21 +1952,9 @@ namespace {
         return cache.get(pos, attack_color);
     }
 
-    King8RuntimeInfo reset_edge_from_liberty_runtime(const Square king, const Color attack_color, King8RuntimeInfo info) {
-        for (size_t dir = 0; dir < kDirFileDelta.size(); ++dir) {
-            const uint8_t bit = static_cast<uint8_t>(1u << dir);
-            if ((info.liberty & bit) == 0) {
-                continue;
-            }
-            const auto sq = king8_square(king, static_cast<int>(dir), attack_color);
-            if (!sq) {
-                continue;
-            }
-            if (is_edge_square(*sq)) {
-                info.liberty &= static_cast<uint8_t>(~bit);
-            }
-        }
-        info.liberty_count = popcount8(info.liberty);
+    King8RuntimeInfo reset_edge_from_liberty_runtime(King8RuntimeInfo info) {
+        info.liberty &= static_cast<uint8_t>(~info.edge_liberty);
+        info.liberty_count = static_cast<uint8_t>(count1s(info.liberty));
         return info;
     }
 
@@ -2125,6 +1962,9 @@ namespace {
         int result = static_cast<int>(info.liberty_count) - 1;
         if (result < 2) {
             return 1;
+        }
+        if (!info.drop_candidate || !pos.hand(attack_color).value()) {
+            return result;
         }
 
         const auto& tables = proof_number_runtime_tables();
@@ -2137,17 +1977,15 @@ namespace {
 
     uint8_t move_candidate_mask_runtime(const Position& pos, const Color attack_color, const Square king, const King8RuntimeInfo& info) {
         uint8_t mask = 0;
-        for (size_t dir = 0; dir < kDirFileDelta.size(); ++dir) {
-            const uint8_t bit = static_cast<uint8_t>(1u << dir);
-            if ((info.move_candidate2 & bit) == 0) {
-                continue;
-            }
-            const auto sq = king8_square(king, static_cast<int>(dir), attack_color);
+        for (unsigned bits = info.move_candidate2; bits; bits &= bits - 1) {
+            const int dir = firstOneFromLSB(bits);
+            const auto sq = king8_square(king, dir, attack_color);
             if (!sq) {
                 continue;
             }
-            if (has_multiple_effect_at(pos, attack_color, *sq) || has_additional_attack_effect_at(pos, attack_color, *sq)) {
-                mask |= bit;
+            const Bitboard direct = effect_set_at(pos, attack_color, *sq);
+            if (direct.popCount() >= 2 || has_additional_attack_effect_at(pos, attack_color, *sq, direct)) {
+                mask |= static_cast<uint8_t>(1u << dir);
             }
         }
         return mask;
@@ -2173,68 +2011,53 @@ namespace {
         const King8RuntimeInfo& info, const uint8_t move_candidate_mask) {
         const auto& tables = proof_number_runtime_tables();
 
-        if (has_pmajor_runtime(pos, attack_color, king)) {
-            return tables.pmajor_liberty[info.liberty][move_candidate_mask];
+        const int major = tables.pmajor_liberty[info.liberty][move_candidate_mask];
+        const int promote = tables.promote_liberty[info.liberty][move_candidate_mask];
+        const int other = tables.other_move_liberty[info.liberty][move_candidate_mask];
+        if ((major == promote && promote == other) || has_pmajor_runtime(pos, attack_color, king)) {
+            return major;
+        }
+        if (promote == other) {
+            return promote;
         }
 
         const Rank relative_rank = makeRank(inverseIfWhite(attack_color, king));
         bool promoted_area = relative_rank == Rank1 || relative_rank == Rank2;
         if (!promoted_area) {
             const auto front = offset_square(king, 0, attack_color == Black ? 1 : -1);
-            promoted_area = front && (effect_set_at(pos, attack_color, *front) & pos.goldsBB(attack_color)).isAny();
+            // OSL の hasEffectByPtype<GOLD> は金と同じ動きの成駒を含めない。
+            promoted_area = front && goldAttack(oppositeColor(attack_color), *front).andIsAny(pos.bbOf(Gold, attack_color));
         }
 
-        if (promoted_area) {
-            return tables.promote_liberty[info.liberty][move_candidate_mask];
-        }
-
-        return tables.other_move_liberty[info.liberty][move_candidate_mask];
+        return promoted_area ? promote : other;
     }
 
     int disproof_after_all_check_runtime(const Position& pos, const Color attack_color,
         const King8RuntimeInfo& info, const uint8_t move_candidate_mask) {
-        int num_checks = popcount8(move_candidate_mask);
+        int num_checks = count1s(move_candidate_mask);
         const int drop_scale = (pos.hand(attack_color).exists<HGold>() ? 1 : 0)
             + (pos.hand(attack_color).exists<HSilver>() ? 1 : 0);
         if (drop_scale > 0) {
-            num_checks += static_cast<int>(popcount8(info.drop_candidate)) * drop_scale;
+            num_checks += count1s(info.drop_candidate) * drop_scale;
         }
         return std::max(1, num_checks);
     }
 
     ProofDisproof fixed_attack_estimation_zero(const Position& pos, const Color attack_color) {
         const Square king = pos.kingSquare(oppositeColor(attack_color));
-        const King8RuntimeInfo info = reset_edge_from_liberty_runtime(king, attack_color, king8_runtime_info_at(pos, attack_color));
+        const King8RuntimeInfo info = reset_edge_from_liberty_runtime(king8_runtime_info_at(pos, attack_color));
         const uint8_t move_mask = move_candidate_mask_runtime(pos, attack_color, king, info);
         int proof = liberty_after_all_drop_runtime(pos, attack_color, info);
-        if (proof >= 2) {
+        // 移動候補がなければ、どの推定表でも証明数はこれ以上減らない。
+        if (proof >= 2 && move_mask != 0) {
             proof = std::min(proof, liberty_after_all_move_runtime(pos, attack_color, king, info, move_mask));
         }
         const int disproof = disproof_after_all_check_runtime(pos, attack_color, info, move_mask);
         return { static_cast<uint32_t>(proof), static_cast<uint32_t>(disproof) };
     }
 
-    std::pair<int, int> osl_piece_number_range(const PieceType ptype) {
-        switch (unpromote_piece_type(ptype)) {
-        case Pawn: return { 0, 18 };
-        case Knight: return { 18, 22 };
-        case Silver: return { 22, 26 };
-        case Gold: return { 26, 30 };
-        case King: return { 30, 32 };
-        case Lance: return { 32, 36 };
-        case Bishop: return { 36, 38 };
-        case Rook: return { 38, 40 };
-        default: return { 0, 0 };
-        }
-    }
-
-    int osl_piece_iteration_key(const Move move) {
-        if (move.isDrop()) {
-            return 0;
-        }
-        const auto range = osl_piece_number_range(move.pieceTypeFrom());
-        return (range.second == 0 ? 128 : range.first) * 256
-            + osl_square_index(move.from());
+    int osl_piece_iteration_key(const Position& pos, const Square square) {
+        return osl_piece_number_group_key(pieceToPieceType(pos.piece(square))) * 256 + osl_square_index(square);
     }
 
     struct MoveWithSortKey {
@@ -2242,34 +2065,11 @@ namespace {
         uint32_t key;
     };
 
-    PieceType osl_old_piece_type(const Position& pos, const Move move) {
-        if (move.isDrop()) {
-            return Occupied;
-        }
-        const Piece piece = pos.piece(move.from());
-        if (piece != Empty) {
-            return pieceToPieceType(piece);
-        }
-        return move.pieceTypeFrom();
-    }
-
-    enum class DfpnCheckGenerationPhase : int {
-        U = 0,
-        Knight = 1,
-        UL = 2,
-        UR = 3,
-        L = 4,
-        R = 5,
-        D = 6,
-        DL = 7,
-        DR = 8,
-        RookLong = 9,
-        BishopLong = 10,
-        DropGold = 11,
-        DropSilver = 12,
-        DropBishop = 13,
-        DropRook = 14,
-        Other = 15,
+    // AddEffectWithEffect::generateKing の生成順。玉の正面へ動く手の後、
+    // 歩・香を打つ前に、盤上の香による開き王手と離れた王手を調べる。
+    enum class DfpnCheckGenerationPhase : uint8_t {
+        U, LanceLong, DropPawn, DropLance, Knight, UL, UR, L, R, D, DL, DR,
+        RookLong, BishopLong, DropGold, DropSilver, DropBishop, DropRook, Other
     };
 
     int dfpn_check_adjacent_dir_index(const Color attacker, const Square king, const Square to) {
@@ -2281,18 +2081,12 @@ namespace {
         return dir_index_from_delta(attacker, file_delta, rank_delta);
     }
 
-    int dfpn_check_adjacent_phase(const int dir_index) {
-        switch (dir_index) {
-        case 1: return static_cast<int>(DfpnCheckGenerationPhase::U);
-        case 0: return static_cast<int>(DfpnCheckGenerationPhase::UL);
-        case 2: return static_cast<int>(DfpnCheckGenerationPhase::UR);
-        case 3: return static_cast<int>(DfpnCheckGenerationPhase::L);
-        case 4: return static_cast<int>(DfpnCheckGenerationPhase::R);
-        case 6: return static_cast<int>(DfpnCheckGenerationPhase::D);
-        case 5: return static_cast<int>(DfpnCheckGenerationPhase::DL);
-        case 7: return static_cast<int>(DfpnCheckGenerationPhase::DR);
-        default: return static_cast<int>(DfpnCheckGenerationPhase::Other);
-        }
+    DfpnCheckGenerationPhase dfpn_check_adjacent_phase(const int dir_index) {
+        using Phase = DfpnCheckGenerationPhase;
+        constexpr std::array<Phase, 8> phases = {
+            Phase::UL, Phase::U, Phase::UR, Phase::L, Phase::R, Phase::DL, Phase::D, Phase::DR
+        };
+        return phases[dir_index];
     }
 
     int dfpn_check_knight_side_index(const Color attacker, const Square king, const Square to) {
@@ -2322,10 +2116,7 @@ namespace {
 
     int dfpn_check_knight_subphase(const Position& pos, const Color attacker, const Move move) {
         const int side = dfpn_check_knight_side_index(attacker, pos.kingSquare(oppositeColor(attacker)), move.to());
-        if (side < 2) {
-            return side * 2 + (move.isDrop() ? 1 : 0);
-        }
-        return 4 + (move.isDrop() ? 1 : 0);
+        return side * 2 + (move.isDrop() ? 1 : 0);
     }
 
     int dfpn_check_gold_drop_subphase(const int dir_index) {
@@ -2371,138 +2162,116 @@ namespace {
         }
     }
 
-    Optional<Square> dfpn_check_long_pinner(const Position& pos, const Color attacker,
-        const Square king, const Square from, const Bitboard& occupied_without_blocker) {
-        // OSL generates opened checks in the long piece's phase.
-        if ((betweenBB(from, king) & pos.occupiedBB()).isAny()) {
-            return null_optional;
-        }
+    // discoveredCheckBB に含まれる駒の後ろから王手をかける駒を探す。
+    Square dfpn_check_long_pinner(const Position& pos, const Color attacker,
+        const Square king, const Square from) {
+        Bitboard occupied_without_blocker = pos.occupiedBB();
+        occupied_without_blocker.xorBit(from);
 
-        Bitboard pinners = pos.bbOf(attacker) & (
-            (pos.bbOf(Rook, Dragon) & rookAttack(king, occupied_without_blocker))
-            | (pos.bbOf(Bishop, Horse) & bishopAttack(king, occupied_without_blocker)));
+        Bitboard pinners = long_attackers_to(pos, attacker, king, occupied_without_blocker);
         while (pinners) {
             const Square pinner = pinners.firstOneFromSQ11();
             if ((betweenBB(pinner, king) & pos.occupiedBB()) == setMaskBB(from)) {
                 return pinner;
             }
         }
-        return null_optional;
+        assert(false);
+        return from;
     }
 
-    int dfpn_check_move_phase(const Position& pos, const Color attacker, const Move move, Square& generator_square) {
-        generator_square = move.isDrop() ? SquareNum : move.from();
+    DfpnCheckGenerationPhase dfpn_check_move_phase(const Position& pos, const Move move, const Square generator) {
+        using Phase = DfpnCheckGenerationPhase;
+        if (move.isDrop()) {
+            switch (move.pieceTypeDropped()) {
+            case Pawn: return Phase::DropPawn;
+            case Lance: return Phase::DropLance;
+            case Knight: return Phase::Knight;
+            case Gold: return Phase::DropGold;
+            case Silver: return Phase::DropSilver;
+            case Bishop: return Phase::DropBishop;
+            case Rook: return Phase::DropRook;
+            default: return Phase::Other;
+            }
+        }
+
+        const PieceType generator_type = pieceToPieceType(pos.piece(generator));
+        if (generator == move.from()) {
+            if (generator_type == Knight && !move.isPromotion()) {
+                return Phase::Knight;
+            }
+            const Square king = pos.kingSquare(oppositeColor(pos.turn()));
+            const int dir = dfpn_check_adjacent_dir_index(pos.turn(), king, move.to());
+            if (dir >= 0) {
+                return dfpn_check_adjacent_phase(dir);
+            }
+        }
+        switch (unpromote_piece_type(generator_type)) {
+        case Lance: return Phase::LanceLong;
+        case Rook: return Phase::RookLong;
+        case Bishop: return Phase::BishopLong;
+        default: return Phase::Other;
+        }
+    }
+
+    int dfpn_check_move_subphase(const Position& pos, const Move move, const DfpnCheckGenerationPhase phase) {
+        using Phase = DfpnCheckGenerationPhase;
+        const Color attacker = pos.turn();
         const Square king = pos.kingSquare(oppositeColor(attacker));
-        if (move.isDrop()) {
-            switch (move.pieceTypeDropped()) {
-            case Pawn:
-            case Lance:
-                return static_cast<int>(DfpnCheckGenerationPhase::U);
-            case Knight:
-                return static_cast<int>(DfpnCheckGenerationPhase::Knight);
-            case Gold:
-                return static_cast<int>(DfpnCheckGenerationPhase::DropGold);
-            case Silver:
-                return static_cast<int>(DfpnCheckGenerationPhase::DropSilver);
-            case Bishop:
-                return static_cast<int>(DfpnCheckGenerationPhase::DropBishop);
-            case Rook:
-                return static_cast<int>(DfpnCheckGenerationPhase::DropRook);
-            default:
-                return static_cast<int>(DfpnCheckGenerationPhase::Other);
-            }
+        switch (phase) {
+        case Phase::Knight:
+            return dfpn_check_knight_subphase(pos, attacker, move);
+        case Phase::DropGold:
+            return dfpn_check_gold_drop_subphase(dfpn_check_adjacent_dir_index(attacker, king, move.to()));
+        case Phase::DropSilver:
+            return dfpn_check_silver_drop_subphase(dfpn_check_adjacent_dir_index(attacker, king, move.to()));
+        case Phase::DropBishop:
+            return dfpn_check_bishop_drop_subphase(dfpn_check_line_dir_index(attacker, king, move.to()));
+        case Phase::DropRook:
+            return dfpn_check_rook_drop_subphase(dfpn_check_line_dir_index(attacker, king, move.to()));
+        default:
+            return 0;
         }
-
-        const PieceType moving_type = pieceToPieceType(pos.piece(move.from()));
-        const PieceType piece_type_to = move.pieceTypeTo(moving_type);
-        Bitboard occupied_without_from = pos.occupiedBB();
-        occupied_without_from.xorBit(move.from());
-        const bool direct_check = Position::attacksFrom(piece_type_to, attacker, move.to(), occupied_without_from).isSet(king);
-        const bool direct_unpromoted_long =
-            direct_check && (piece_type_to == Bishop || piece_type_to == Rook);
-
-        const bool opens_line = pos.discoveredCheckBB().isSet(move.from());
-        if (opens_line && !direct_unpromoted_long) {
-            if (const auto pinner = dfpn_check_long_pinner(pos, attacker, king, move.from(), occupied_without_from)) {
-                const PieceType generator_type = unpromote_piece_type(pieceToPieceType(pos.piece(*pinner)));
-                if (unpromote_piece_type(moving_type) != generator_type) {
-                    generator_square = *pinner;
-                }
-                return static_cast<int>(generator_type == Rook
-                    ? DfpnCheckGenerationPhase::RookLong : DfpnCheckGenerationPhase::BishopLong);
-            }
-        }
-
-        if (direct_check) {
-            if (piece_type_to == Knight) {
-                return static_cast<int>(DfpnCheckGenerationPhase::Knight);
-            }
-            const int adjacent_dir = dfpn_check_adjacent_dir_index(attacker, king, move.to());
-            if (adjacent_dir >= 0) {
-                return dfpn_check_adjacent_phase(adjacent_dir);
-            }
-            if (piece_type_to == Bishop || piece_type_to == Horse) {
-                return static_cast<int>(DfpnCheckGenerationPhase::BishopLong);
-            }
-            if (piece_type_to == Rook || piece_type_to == Dragon) {
-                return static_cast<int>(DfpnCheckGenerationPhase::RookLong);
-            }
-
-            const int line_dir = dfpn_check_line_dir_index(attacker, king, move.to());
-            if (line_dir >= 0) {
-                return dfpn_check_adjacent_phase(line_dir);
-            }
-        }
-
-        if (opens_line && !isAligned<true>(move.from(), move.to(), king)) {
-            const int line_dir = dfpn_check_line_dir_index(attacker, king, move.from());
-            if (line_dir >= 0) {
-                return dfpn_check_adjacent_phase(line_dir);
-            }
-        }
-
-        // OSL AddEffectWithEffect::generateKing emits remaining long-piece
-        // checks from the rook/bishop long generators after adjacent phases.
-        // If our direct-check classifier missed one, keep it in the same raw
-        // phase instead of falling through to Other, because OslDfPn::sort depends
-        // on the resulting oldPtype segments.
-        if (moving_type == Bishop || moving_type == Horse) {
-            return static_cast<int>(DfpnCheckGenerationPhase::BishopLong);
-        }
-        if (moving_type == Rook || moving_type == Dragon) {
-            return static_cast<int>(DfpnCheckGenerationPhase::RookLong);
-        }
-
-        return static_cast<int>(DfpnCheckGenerationPhase::Other);
     }
 
-    int dfpn_check_move_subphase(const Position& pos, const Color attacker, const Move move, const int phase) {
-        if (move.isDrop()) {
-            const Square king = pos.kingSquare(oppositeColor(attacker));
-            switch (move.pieceTypeDropped()) {
-            case Pawn:
-                return 1;
-            case Lance:
-                return 2;
-            case Knight:
-                return dfpn_check_knight_subphase(pos, attacker, move);
-            case Gold:
-                return dfpn_check_gold_drop_subphase(dfpn_check_adjacent_dir_index(attacker, king, move.to()));
-            case Silver:
-                return dfpn_check_silver_drop_subphase(dfpn_check_adjacent_dir_index(attacker, king, move.to()));
-            case Bishop:
-                return dfpn_check_bishop_drop_subphase(dfpn_check_line_dir_index(attacker, king, move.to()));
-            case Rook:
-                return dfpn_check_rook_drop_subphase(dfpn_check_line_dir_index(attacker, king, move.to()));
-            default:
-                return 0;
-            }
+    int dfpn_open_check_order(const Position& pos, const Square king, const Move move) {
+        const Square from = move.from();
+        const Square to = move.to();
+        // 遠隔駒と玉を結ぶ線上で玉の隣へ進む手は、線を開ける手の後。
+        if (isAligned<true>(from, to, king)) {
+            return SquareNum;
         }
+        if (squareRelation(from, to) == DirecMisc) {
+            // 桂は左、右の順に跳ねる。
+            return orient_for_attacker(pos.turn(), makeFile(to) - makeFile(from)) > 0 ? 0 : 1;
+        }
+        // PieceOnBoard::generateLance は香だけ遠い升から生成する。
+        const PieceType type = pieceToPieceType(pos.piece(from));
+        if (type == Lance) {
+            return -squareDistance(from, to);
+        }
+        // OSL PieceOnBoard は反対方向を対にして近い升から生成する。
+        // UL, DR, UR, DL, U, D, L, R の順。玉は U, D が UR, DL より先。
+        constexpr std::array<int, 8> order = { 0, 4, 2, 6, 7, 3, 5, 1 };
+        constexpr std::array<int, 8> king_order = { 0, 2, 4, 6, 7, 5, 3, 1 };
+        const int dir = dfpn_check_line_dir_index(pos.turn(), to, from);
+        const int group = type == King ? king_order[dir] : order[dir];
+        return group * 9 + squareDistance(from, to);
+    }
 
-        if (phase == static_cast<int>(DfpnCheckGenerationPhase::Knight)) {
-            return dfpn_check_knight_subphase(pos, attacker, move);
+    int dfpn_long_check_order(const Move move, const DfpnCheckGenerationPhase phase) {
+        // 飛車は縦移動の後に横移動。角は筋と段の和が同じ斜線を先に調べる。
+        // 龍・馬の一歩の移動は升順。
+        const Square from = move.from();
+        const Square to = move.to();
+        if (phase == DfpnCheckGenerationPhase::RookLong && squareDistance(from, to) > 1) {
+            if (makeFile(from) == makeFile(to)) return 0;
+            if (makeRank(from) == makeRank(to)) return 1;
         }
-        return 0;
+        if (phase == DfpnCheckGenerationPhase::BishopLong) {
+            if (makeFile(from) + makeRank(from) == makeFile(to) + makeRank(to)) return 0;
+            if (makeFile(from) - makeRank(from) == makeFile(to) - makeRank(to)) return 1;
+        }
+        return osl_square_index(to);
     }
 
     template <class MoveContainer>
@@ -2550,8 +2319,13 @@ namespace {
         size_t cur = 0;
         PieceType last_piece_type = Occupied;
         for (; cur < moves.size(); ++cur) {
-            const PieceType piece_type = osl_old_piece_type(pos, moves[cur]);
-            if (moves[cur].isDrop() || piece_type == last_piece_type) {
+            const Move move = moves[cur];
+            if (move.isDrop()) {
+                continue;
+            }
+            const Piece piece = pos.piece(move.from());
+            const PieceType piece_type = piece != Empty ? pieceToPieceType(piece) : move.pieceTypeFrom();
+            if (piece_type == last_piece_type) {
                 continue;
             }
             sort_segment(last_sorted, cur);
@@ -2566,7 +2340,7 @@ namespace {
         bool has_effect = false;
 
         LibertyEstimate estimate(const uint8_t liberties) const {
-            const uint8_t count = popcount8(liberties & uncovered);
+            const uint8_t count = static_cast<uint8_t>(count1s(liberties & uncovered));
             return { std::max<uint8_t>(count, 1), has_effect };
         }
     };
@@ -2617,9 +2391,6 @@ namespace {
     }
 
     bool immediate_can_checkmate_drop_ptype(const PieceType piece_type, const int dir_index, const uint8_t liberty_mask) {
-        if (piece_type == King || piece_type == Pawn) {
-            return false;
-        }
         const auto& effect = check_effect_masks(piece_type, dir_index).adjacent;
         // A dropped piece cannot cover its own square.
         return effect.has_effect && (liberty_mask & (effect.uncovered | (1u << dir_index))) == 0;
@@ -2633,14 +2404,13 @@ namespace {
             return true;
         }
 
-        Bitboard long_effect = effect_set_at(pos, attack_color, drop);
-        long_effect &= pos.bbOf(attack_color);
-        long_effect &= pos.bbOf(Lance, Bishop, Rook, Horse, Dragon);
+        const Bitboard long_effect = effect_set_at(pos, attack_color, drop)
+            & pos.bbOf(Lance, Bishop, Rook, Horse, Dragon);
         if (!long_effect.isAny()) {
             return true;
         }
         while (blocking_mask != 0) {
-            const int blocking_dir = lsb_u8(static_cast<uint8_t>(blocking_mask));
+            const int blocking_dir = firstOneFromLSB(blocking_mask);
             blocking_mask &= blocking_mask - 1;
             const auto pos1 = king8_square(target_king, blocking_dir, attack_color);
             if (!pos1) {
@@ -2671,55 +2441,31 @@ namespace {
 
         const Square from = move.from();
         const Square to = move.to();
-        const Bitboard attackers_to_to = effect_set_at(pos, attack_color, to);
-        const Bitboard from_effect = Position::attacksFrom(move.pieceTypeFrom(), attack_color, from, pos.occupiedBB());
 
         while (mask != 0) {
-            const int liberty_dir = lsb_u8(static_cast<uint8_t>(mask));
+            const int liberty_dir = firstOneFromLSB(mask);
             mask &= mask - 1;
             const auto pos1 = king8_square(target_king, liberty_dir, attack_color);
             if (!pos1) {
                 continue;
             }
 
-            const Bitboard effect_at_pos1 = effect_set_at(pos, attack_color, *pos1);
-            int count = effect_at_pos1.popCount();
-            if (from_effect.isSet(*pos1)) {
-                --count;
-            }
-            if (count <= 0) {
-                return false;
-            }
-
-            Bitboard blocking = effect_at_pos1 & attackers_to_to;
-            while (blocking.isAny()) {
-                const Square attacker_sq = blocking.firstOneFromSQ11();
-                if (attacker_sq == from) {
-                    continue;
-                }
-                const PieceType attacker_ptype = pieceToPieceType(pos.piece(attacker_sq));
-                if (!isSlider(attacker_ptype)) {
-                    continue;
-                }
+            Bitboard remaining = effect_set_at(pos, attack_color, *pos1);
+            remaining.clearBit(from);
+            // 着手先で遮られない利きが一つでもあればよい。
+            while (remaining.isAny()) {
+                const Square attacker_sq = remaining.constFirstOneFromSQ11();
                 if (!betweenBB(attacker_sq, *pos1).isSet(to)) {
-                    continue;
+                    break;
                 }
-                --count;
-                if (count <= 0) {
-                    return false;
-                }
+                remaining.clearBit(attacker_sq);
+            }
+            if (!remaining.isAny()) {
+                return false;
             }
         }
 
         return true;
-    }
-
-    bool immediate_same_king_ray(const Square king, const Square lhs, const Square rhs) {
-        if (lhs == king) {
-            return rhs == king;
-        }
-        const auto direction = Effect8::directions_of(king, lhs);
-        return direction != Effect8::DIRECTIONS_ZERO && direction == Effect8::directions_of(king, rhs);
     }
 
     bool immediate_opponent_long_effect_follows(const Position& pos, const Color attack_color, const Move move) {
@@ -2727,40 +2473,12 @@ namespace {
             return false;
         }
 
-        const int file_delta = static_cast<int>(makeFile(move.to())) - static_cast<int>(makeFile(move.from()));
-        const int rank_delta = static_cast<int>(makeRank(move.to())) - static_cast<int>(makeRank(move.from()));
-        if (file_delta == 0 && rank_delta == 0) {
-            return false;
-        }
-        if (file_delta != 0 && rank_delta != 0 && std::abs(file_delta) != std::abs(rank_delta)) {
-            return false;
-        }
-
-        const int file_step = file_delta == 0 ? 0 : (file_delta > 0 ? 1 : -1);
-        const int rank_step = rank_delta == 0 ? 0 : (rank_delta > 0 ? 1 : -1);
         const Color defense_color = oppositeColor(attack_color);
         Bitboard occupied_without_from = pos.occupiedBB();
         occupied_without_from.clearBit(move.from());
-
-        // OSL checks longEffectNumTable()[moving_piece][direction(from,to)].
-        // That table is keyed by the moving piece's current square; it does
-        // not inspect opponent long effects beyond the destination square.
-        Optional<Square> scan = offset_square(move.from(), -file_step, -rank_step);
-        while (scan) {
-            const Piece piece = pos.piece(*scan);
-            if (piece == Empty) {
-                scan = offset_square(*scan, -file_step, -rank_step);
-                continue;
-            }
-            if (pieceToColor(piece) != defense_color) {
-                return false;
-            }
-            const PieceType piece_type = pieceToPieceType(piece);
-            return isSlider(piece_type)
-                && Position::attacksFrom(piece_type, defense_color, *scan, occupied_without_from).isSet(move.to());
-        }
-
-        return false;
+        // 移動元を空けたことで新たに着手先に届く相手の利きだけを調べる。
+        const Bitboard before = effect_set_at(pos, defense_color, move.to());
+        return long_attackers_to(pos, defense_color, move.to(), occupied_without_from).andIsAny(~before);
     }
 
     bool immediate_reject_prook_false_positive(const Position& pos, const Color attack_color,
@@ -2778,11 +2496,6 @@ namespace {
         }
 
         const Color defense_color = oppositeColor(attack_color);
-        Bitboard occupied_after = pos.occupiedBB();
-        occupied_after.clearBit(from);
-        occupied_after.setBit(to);
-        const auto from_effect = Position::attacksFrom(move.pieceTypeFrom(), attack_color, from, pos.occupiedBB());
-        const auto moved_effect = Position::attacksFrom(move.pieceTypeTo(), attack_color, to, occupied_after);
 
         const auto rejects_by_escape_square = [&](const Optional<Square>& pos2) {
             if (!pos2) {
@@ -2792,15 +2505,9 @@ namespace {
             if (piece2 != Empty && pieceToColor(piece2) == defense_color) {
                 return false;
             }
-            const Bitboard effect_at_pos2 = effect_set_at(pos, attack_color, *pos2);
-            int count = effect_at_pos2.popCount();
-            if (from_effect.isSet(*pos2)) {
-                --count;
-            }
-            if (moved_effect.isSet(*pos2)) {
-                ++count;
-            }
-            return count == 0 || (count == 1 && moved_effect.isSet(*pos2));
+            Bitboard remaining = effect_set_at(pos, attack_color, *pos2);
+            remaining.clearBit(from);
+            return !remaining.isAny();
         };
         const auto moved_piece_matches_offset = [&](const int file_delta, const int rank_delta) {
             const auto sq = offset_square(target_king, file_delta, rank_delta);
@@ -2858,7 +2565,7 @@ namespace {
     ProofNumberRuntimeTables::ProofNumberRuntimeTables() {
         // All directions in the masks are relative to the attacker.
         for (int liberty_mask = 0; liberty_mask < 0x100; ++liberty_mask) {
-            const uint8_t liberty_count = popcount8(static_cast<uint8_t>(liberty_mask));
+            const uint8_t liberty_count = static_cast<uint8_t>(count1s(liberty_mask));
             std::array<std::array<LibertyEstimate, 8>, PieceTypeNum> short_liberties{};
             if (liberty_count > 2) {
                 for (int piece = Pawn; piece < PieceTypeNum; ++piece) {
@@ -2870,13 +2577,17 @@ namespace {
 
                 for (int drop_mask = 0; drop_mask < 0x100; ++drop_mask) {
                     const int liberty_drop_mask = (liberty_mask << 8) | drop_mask;
+                    // 逃げ道と重なる方向を除いた行は、昇順の走査で既に計算済み。
+                    const int effective_drop_mask = drop_mask & ~liberty_mask;
+                    if (effective_drop_mask != drop_mask) {
+                        drop_liberty[liberty_drop_mask] = drop_liberty[(liberty_mask << 8) | effective_drop_mask];
+                        continue;
+                    }
                     for (size_t piece_index = 0; piece_index < kStandPieceTypes.size(); ++piece_index) {
                         const PieceType piece_type = kStandPieceTypes[piece_index];
                         uint8_t minimum_liberty = liberty_count;
-                        for (size_t dir = 0; dir < kDirFileDelta.size(); ++dir) {
-                            if ((drop_mask & ~liberty_mask & (1 << dir)) == 0) {
-                                continue;
-                            }
+                        for (unsigned bits = drop_mask; bits; bits &= bits - 1) {
+                            const int dir = firstOneFromLSB(bits);
                             const LibertyEstimate estimate = short_liberties[piece_type][dir];
                             if (estimate.has_effect) {
                                 minimum_liberty = std::min(minimum_liberty, estimate.liberty);
@@ -2895,10 +2606,8 @@ namespace {
                 uint8_t promote = pmajor;
                 uint8_t other = pmajor;
                 if (!overlaps && liberty_count > 2) {
-                    for (size_t dir = 0; dir < kDirFileDelta.size(); ++dir) {
-                        if ((move_mask & (1 << dir)) == 0) {
-                            continue;
-                        }
+                    for (unsigned bits = move_mask; bits; bits &= bits - 1) {
+                        const int dir = firstOneFromLSB(bits);
                         pmajor = std::min(pmajor, short_liberties[Dragon][dir].liberty);
                         pmajor = std::min(pmajor, short_liberties[Horse][dir].liberty);
                         for (const PieceType piece_type : kStandPieceTypes) {
@@ -2952,9 +2661,7 @@ namespace {
             return fallback;
         }
 
-        const int distance = std::max(
-            std::abs(static_cast<int>(makeFile(king)) - static_cast<int>(makeFile(to))),
-            std::abs(static_cast<int>(makeRank(king)) - static_cast<int>(makeRank(to))));
+        const int distance = squareDistance(king, to);
         if (distance > 2) {
             if (!isSlider(piece_type)) {
                 return fallback;
@@ -2973,9 +2680,11 @@ namespace {
         if (!neighboring && liberty.has_effect) {
             ++value;
         }
-        if (neighboring && (attack_support >= 2
-            || (!move.isDrop() && has_additional_attack_effect_at(pos, attacker, to)))) {
-            --value;
+        if (neighboring) {
+            if (attack_support >= 2 || (!move.isDrop()
+                && has_additional_attack_effect_at(pos, attacker, to, effect_set_at(pos, attacker, to)))) {
+                --value;
+            }
         }
         return std::max(value, 1);
     }
@@ -3184,7 +2893,7 @@ namespace {
     }
 
     bool is_ignored_unpromote_check_variant(const Move move, const Color attacker) {
-        if (move.isDrop() || move.isPromotion()) {
+        if (move.isPromotion()) {
             return false;
         }
 
@@ -3203,14 +2912,14 @@ namespace {
         }
     }
 
-    void append_ignored_unpromote_checks(Position& pos, std::vector<Move>& moves) {
+    void append_ignored_unpromote_checks(const Position& pos, std::vector<Move>& moves, const Bitboard& open) {
         const Color attacker = pos.turn();
         const size_t base_size = moves.size();
         for (size_t i = 0; i < base_size; ++i) {
             const Move unpromoted = ignored_unpromoted_move(moves[i], attacker);
             // 不成でも直接王手か開き王手になる候補だけを追加する。
             if (unpromoted && (unpromoted_piece_has_effect_to_king(pos, unpromoted, attacker)
-                || osl_pin_or_open_shadow(pos, attacker, unpromoted.from()))) {
+                || open.isSet(unpromoted.from()))) {
                 moves.push_back(unpromoted);
             }
         }
@@ -3254,25 +2963,6 @@ namespace {
             return state.board_number_;
         }
 
-        static Optional<OslPieceNumberState> from_history(
-            const Position& root_position,
-            const std::vector<Move>& history) {
-            OslPieceNumberState state;
-            if (!state.initialize(root_position)) {
-                return null_optional;
-            }
-            for (const Move move : history) {
-                if (!state.apply_move(move)) {
-                    return null_optional;
-                }
-            }
-            return state;
-        }
-
-        int number_of_move_piece(const Move move) const {
-            return move.isDrop() ? -1 : number_of_square(move.from());
-        }
-
         int number_of_square(const Square square) const {
             if (!isInSquare(square)) {
                 return -1;
@@ -3292,8 +2982,9 @@ namespace {
                 return false;
             }
             if (undo) {
-                *undo = Undo{};
                 undo->previous_turn = pieces_turn_;
+                // Undo を再利用した場合も、捕獲時だけ captured_before を参照する。
+                undo->captured_num = -1;
             }
             if (move.isDrop()) {
                 const Color owner = pieces_turn_;
@@ -3368,7 +3059,7 @@ namespace {
         }
 
     private:
-        std::array<PieceInfo, 40> pieces_{};
+        std::array<PieceInfo, kOslPieceCount> pieces_{};
         std::array<int, SquareNum> board_number_{};
 
         bool set_piece(const Color owner, const Square square, const PieceType ptype) {
@@ -3379,7 +3070,7 @@ namespace {
                 if (pieces_[num].used) {
                     continue;
                 }
-                if (ptype == King && num != 30 + static_cast<int>(owner)) {
+                if (ptype == King && num != begin + static_cast<int>(owner)) {
                     continue;
                 }
                 pieces_[num] = { owner, ptype, square, true };
@@ -3452,6 +3143,10 @@ namespace {
         Optional<std::array<int, SquareNum>> board_order;
         Optional<Bitboard> pinned_attack;
         const auto try_move = [&](const Move move, const int dir_index) -> Move {
+            const auto& effect = check_effect_masks(move.pieceTypeTo(), dir_index).adjacent;
+            if (!effect.has_effect || (king8_info.liberty & effect.uncovered) != 0) {
+                return Move::moveNone();
+            }
             if (!pinned_attack) {
                 pinned_attack = pinned_pieces_of(pos, attack_color);
             }
@@ -3460,10 +3155,6 @@ namespace {
                 return Move::moveNone();
             }
             if (immediate_opponent_long_effect_follows(pos, attack_color, move)) {
-                return Move::moveNone();
-            }
-            const auto& effect = check_effect_masks(move.pieceTypeTo(), dir_index).adjacent;
-            if (!effect.has_effect || (king8_info.liberty & effect.uncovered) != 0) {
                 return Move::moveNone();
             }
             if (!immediate_candidate_preserves_liberty_candidate_effect(
@@ -3476,22 +3167,18 @@ namespace {
             return move;
         };
 
-        for (int dir_index = 0; dir_index < 8; ++dir_index) {
-            const uint8_t bit = static_cast<uint8_t>(1u << dir_index);
-            if ((king8_info.move_candidate2 & bit) == 0) {
-                continue;
-            }
+        for (unsigned bits = king8_info.move_candidate2; bits; bits &= bits - 1) {
+            const int dir_index = firstOneFromLSB(bits);
             const auto to = king8_square(target_king, dir_index, attack_color);
             if (!to) {
                 continue;
             }
-            const Bitboard effect_at_to = effect_set_at(pos, attack_color, *to);
-            if (effect_at_to.popCount() < 2
-                && !has_additional_attack_effect_at(pos, attack_color, *to)) {
+            Bitboard attackers = effect_set_at(pos, attack_color, *to);
+            if (attackers.popCount() < 2
+                && !has_additional_attack_effect_at(pos, attack_color, *to, attackers)) {
                 continue;
             }
 
-            Bitboard attackers = effect_at_to & pos.bbOf(attack_color);
             const auto visit_from = [&](const Square from, const auto& visit) -> Move {
                 const PieceType type = pieceToPieceType(pos.piece(from));
                 if (type == King || type == Empty) {
@@ -3506,8 +3193,25 @@ namespace {
                 return visit(makeCaptureMove(type, from, *to, pos), dir_index);
             };
 
+            // 移動元が一つなら visit_from の成・不成の順がそのまま探索順になる。
+            attackers &= ~pos.bbOf(King, attack_color);
+            if (attackers.isOneBit()) {
+                const Square from = attackers.constFirstOneFromSQ11();
+                if (current_piece_numbers) {
+                    const int num = current_piece_numbers->number_of_square(from);
+                    const auto* piece = current_piece_numbers->piece_of_number(num);
+                    if (!piece || piece->owner != attack_color || piece->square != from) {
+                        continue;
+                    }
+                }
+                if (const Move mate = visit_from(from, try_move)) {
+                    return mate;
+                }
+                continue;
+            }
+
             if (current_piece_numbers) {
-                for (int num = 0; num < 40; ++num) {
+                for (int num = 0; num < kOslPieceCount; ++num) {
                     const auto* piece = current_piece_numbers->piece_of_number(num);
                     if (!piece || piece->owner != attack_color
                         || !isInSquare(piece->square) || !attackers.isSet(piece->square)) {
@@ -3557,98 +3261,83 @@ namespace {
         return Move::moveNone();
     }
 
-    void reorder_osl_numbered_check_moves(
-        const Position& pos,
-        std::vector<Move>& moves,
-        const Position& root_position,
-        const std::vector<Move>& move_history,
-        const OslPieceNumberState* current_piece_numbers) {
-        if (moves.size() < 2) {
-            return;
+    struct RawCheckMove {
+        Move move;
+        DfpnCheckGenerationPhase phase;
+        uint8_t subphase;
+        int16_t destination;
+        int piece_number;
+
+        bool operator<(const RawCheckMove& rhs) const {
+            if (phase != rhs.phase) return phase < rhs.phase;
+            if (subphase != rhs.subphase) return subphase < rhs.subphase;
+            if (piece_number != rhs.piece_number) return piece_number < rhs.piece_number;
+            if (destination != rhs.destination) return destination < rhs.destination;
+            return move.isPromotion() > rhs.move.isPromotion();
         }
-        Optional<OslPieceNumberState> reconstructed_state;
-        const OslPieceNumberState* state = current_piece_numbers;
-        if (!state) {
-            reconstructed_state = OslPieceNumberState::from_history(root_position, move_history);
-            if (reconstructed_state) {
-                state = &*reconstructed_state;
-            }
-        }
-        if (!state) {
-            return;
-        }
+    };
 
-        struct RawCheckKey {
-            int phase;
-            int subphase;
-            int primary;
-            int drop;
-            int secondary;
-            int promotion;
-
-            bool operator<(const RawCheckKey& rhs) const {
-                if (phase != rhs.phase) return phase < rhs.phase;
-                if (subphase != rhs.subphase) return subphase < rhs.subphase;
-                if (primary != rhs.primary) return primary < rhs.primary;
-                if (drop != rhs.drop) return drop < rhs.drop;
-                if (secondary != rhs.secondary) return secondary < rhs.secondary;
-                return promotion < rhs.promotion;
-            }
-        };
-
-        const auto raw_key = [&](const Move move) -> RawCheckKey {
-            Square generator_square;
-            const int phase = dfpn_check_move_phase(pos, pos.turn(), move, generator_square);
-            const int subphase = dfpn_check_move_subphase(pos, pos.turn(), move, phase);
-            int from_key = 0;
-            if (!move.isDrop()) {
-                int piece_number = state->number_of_square(generator_square);
-                if (piece_number < 0 && generator_square != move.from()) {
-                    piece_number = state->number_of_move_piece(move);
-                }
-                from_key = piece_number >= 0 ? piece_number : osl_piece_iteration_key(move);
-            }
-            const bool long_piece_phase =
-                phase == static_cast<int>(DfpnCheckGenerationPhase::BishopLong)
-                || phase == static_cast<int>(DfpnCheckGenerationPhase::RookLong);
-            return RawCheckKey{
-                phase,
-                subphase,
-                long_piece_phase ? from_key : osl_square_index(move.to()),
-                move.isDrop() ? 1 : 0,
-                long_piece_phase ? osl_square_index(move.to()) : from_key,
-                move.isPromotion() ? 0 : 1
-            };
-        };
-
-        struct RawKeyedMove {
-            Move move;
-            RawCheckKey key;
-        };
-
-        std::array<RawKeyedMove, kMoveBufferSize> ordered;
-        std::array<Move, kMoveBufferSize> ignored_unpromotes;
-        size_t ordered_size = 0;
-        size_t ignored_unpromotes_size = 0;
-        for (const Move move : moves) {
-            if (is_ignored_unpromote_check_variant(move, pos.turn())) {
-                ignored_unpromotes[ignored_unpromotes_size++] = move;
+    // 通常探索と固定深さ探索で AddEffectWithEffect の生成順を共有する。
+    template <class MoveContainer>
+    void generate_raw_check_moves(const Position& pos, const CheckInfo& ci, MoveContainer& moves,
+        const OslPieceNumberState* piece_numbers) {
+        const Square king = pos.kingSquare(oppositeColor(pos.turn()));
+        std::array<RawCheckMove, kMoveBufferSize> ordered;
+        size_t count = 0;
+        const auto append = [&](const Move move, const Square generator) {
+            const auto phase = dfpn_check_move_phase(pos, move, generator);
+            const int subphase = dfpn_check_move_subphase(pos, move, phase);
+            int piece_number = 0;
+            int destination;
+            if (move.isDrop()) {
+                // 香は玉に近い升から、飛角は各方向の遠い升から打つ。
+                const int distance = squareDistance(king, move.to());
+                destination = move.pieceTypeDropped() == Lance ? distance : -distance;
             }
             else {
-                ordered[ordered_size++] = RawKeyedMove{ move, raw_key(move) };
+                // 同種の駒の順序には移動・持ち駒の出入りを反映した駒番号を使う。
+                piece_number = piece_numbers ? piece_numbers->number_of_square(generator) : -1;
+                if (piece_number < 0) {
+                    piece_number = osl_piece_iteration_key(pos, generator);
+                }
+                destination = generator == move.from()
+                    ? dfpn_long_check_order(move, phase) : dfpn_open_check_order(pos, king, move);
             }
-        }
-        std::sort(ordered.begin(), ordered.begin() + static_cast<std::ptrdiff_t>(ordered_size),
-            [](const RawKeyedMove& lhs, const RawKeyedMove& rhs) {
-                return lhs.key < rhs.key;
-            });
+            assert(count < ordered.size());
+            ordered[count++] = { move, phase, static_cast<uint8_t>(subphase), static_cast<int16_t>(destination), piece_number };
+        };
 
-        size_t out = 0;
-        for (size_t i = 0; i < ordered_size; ++i) {
-            moves[out++] = ordered[i].move;
+        std::array<ExtMove, kMoveBufferSize> buffer;
+        const ExtMove* last = generateCheckAllMoves(buffer.data(), pos, ci);
+        Square blocker = SquareNum;
+        Square pinner = SquareNum;
+        for (const ExtMove* it = buffer.data(); it != last; ++it) {
+            const Move move = it->move;
+            if (move.isDrop()) {
+                append(move, SquareNum);
+                continue;
+            }
+            const PieceType type = pieceToPieceType(pos.piece(move.from()));
+            if ((type & PTPromote) ? move.isPromotion() : is_ignored_unpromote_check_variant(move, pos.turn())) {
+                continue;
+            }
+            if (!ci.dcBB.isSet(move.from())) {
+                append(move, move.from());
+                continue;
+            }
+            // OSL は開き王手を兼ねる桂の王手を桂の生成時にも列挙する。
+            if (type == Knight && !move.isPromotion() && knightAttack(pos.turn(), move.to()).isSet(king)) {
+                append(move, move.from());
+            }
+            if (blocker != move.from()) {
+                blocker = move.from();
+                pinner = dfpn_check_long_pinner(pos, pos.turn(), king, blocker);
+            }
+            append(move, pinner);
         }
-        for (size_t i = 0; i < ignored_unpromotes_size; ++i) {
-            moves[out++] = ignored_unpromotes[i];
+        std::sort(ordered.begin(), ordered.begin() + static_cast<std::ptrdiff_t>(count));
+        for (size_t i = 0; i < count; ++i) {
+            moves.push_back(ordered[i].move);
         }
     }
 
@@ -3678,13 +3367,14 @@ namespace {
                 ++end;
             }
 
-            if (end - begin > 1) {
+            // 同じ駒の成・不成だけなら生成順を維持する。
+            if (end - begin > 2 || (end - begin == 2 && first.from() != moves[begin + 1].from())) {
                 std::stable_sort(
                     moves.begin() + static_cast<std::ptrdiff_t>(begin),
                     moves.begin() + static_cast<std::ptrdiff_t>(end),
                     [&](const Move lhs, const Move rhs) {
-                        const int lhs_num = current_piece_numbers->number_of_move_piece(lhs);
-                        const int rhs_num = current_piece_numbers->number_of_move_piece(rhs);
+                        const int lhs_num = current_piece_numbers->number_of_square(lhs.from());
+                        const int rhs_num = current_piece_numbers->number_of_square(rhs.from());
                         if (lhs_num < 0 || rhs_num < 0 || lhs_num == rhs_num) {
                             return false;
                         }
@@ -3715,42 +3405,6 @@ namespace {
         }
     }
 
-    bool osl_pin_or_open_shadow(const Position& pos, const Color attacker, const Square blocker) {
-        const Square king = pos.kingSquare(oppositeColor(attacker));
-        if (!isInSquare(king)) {
-            return false;
-        }
-        if ((betweenBB(blocker, king) & pos.occupiedBB()).isAny()) {
-            return false;
-        }
-
-        Bitboard occupied_without_blocker = pos.occupiedBB();
-        occupied_without_blocker.xorBit(blocker);
-        Bitboard pinners = pos.bbOf(attacker)
-            & ((rookAttack(king, occupied_without_blocker) & pos.bbOf(Rook, Dragon))
-                | (bishopAttack(king, occupied_without_blocker) & pos.bbOf(Bishop, Horse))
-                | (lanceAttack(oppositeColor(attacker), king, occupied_without_blocker) & pos.bbOf(Lance)));
-
-        while (pinners) {
-            const Square pinner = pinners.firstOneFromSQ11();
-            if ((betweenBB(pinner, king) & pos.occupiedBB()) == setMaskBB(blocker)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool is_legal_check_move(Position& pos, const Move move) {
-        if (!pos.moveIsLegal(move)) {
-            return false;
-        }
-        StateInfo st;
-        pos.doMove(move, st);
-        const bool gives_check = pos.inCheck();
-        pos.undoMove(move);
-        return gives_check;
-    }
-
     bool has_pawn_drop_checkmate(Position& pos, const Color us) {
         if (!pos.hand(us).exists<HPawn>()) {
             return false;
@@ -3774,45 +3428,33 @@ namespace {
     }
 
     void generate_check_moves(Position& pos, std::vector<Move>& moves,
-        const Position& root_position, const std::vector<Move>& move_history,
         const OslPieceNumberState* current_piece_numbers) {
         moves.clear();
+        const CheckInfo ci(pos);
         if (pos.inCheck()) {
             std::array<ExtMove, kMoveBufferSize> buffer;
-            ExtMove* last = generateOslmateEscapeMoves(buffer.data(), pos, false, false);
+            ExtMove* last = generateOslmateEscapeMoves(buffer.data(), pos, false);
             moves.reserve(static_cast<size_t>(last - buffer.data()));
             for (ExtMove* it = buffer.data(); it != last; ++it) {
                 // OSL OslDfPn::generateCheck uses GenerateEscape::generateKingEscape,
                 // which includes king moves, captures of the checker, and blocks.
-                if (pos.checkMoveIsEvasion(it->move)
-                    && is_legal_check_move(pos, it->move)) {
+                if (pos.moveGivesCheck(it->move, ci) && pos.moveIsLegal(it->move)) {
                     moves.push_back(it->move);
                 }
             }
+            reorder_osl_numbered_escape_target_moves(current_piece_numbers, moves);
         }
         else {
-            std::array<ExtMove, kMoveBufferSize> candidate_buffer;
-            ExtMove* candidate_last = generateMoves<CheckAllOslmate>(candidate_buffer.data(), pos);
-            moves.reserve(static_cast<size_t>(candidate_last - candidate_buffer.data()));
-            for (ExtMove* it = candidate_buffer.data(); it != candidate_last; ++it) {
-                moves.push_back(it->move);
-            }
+            generate_raw_check_moves(pos, ci, moves, current_piece_numbers);
         }
-        append_ignored_unpromote_checks(pos, moves);
-
-        reorder_osl_numbered_check_moves(pos, moves, root_position, move_history, current_piece_numbers);
-
-        // OSL OslDfPn::generateCheck applies OslDfPn::sort directly to the
-        // AddEffectWithEffect raw order.  cshogi's generic CheckAll generator
-        // has a different raw order, so normalize to the OSL phase / target /
-        // piece-number order before applying the same segment sort.
+        append_ignored_unpromote_checks(pos, moves, ci.dcBB);
         sort_moves(pos, pos.turn(), moves);
     }
 
-    void append_full_width_escapes(Position& pos, std::vector<Move>& moves,
+    void append_additional_escapes(Position& pos, std::vector<Move>& moves, const bool delay_node,
         const OslPieceNumberState* current_piece_numbers) {
         std::array<ExtMove, kMoveBufferSize> buffer;
-        const ExtMove* last = generateOslmateEscapeMoves(buffer.data(), pos, false, false);
+        const ExtMove* last = generateOslmateEscapeMoves(buffer.data(), pos, false);
         FixedMoveVector<kCheckOrEscapeMoveCapacity> others;
         for (const ExtMove* it = buffer.data(); it != last; ++it) {
             others.push_back(it->move);
@@ -3823,19 +3465,22 @@ namespace {
         // 簡易生成済みの応手は先頭に残し、追加分だけを生成順に連結する。
         const auto original_size = static_cast<std::ptrdiff_t>(moves.size());
         for (const Move move : others) {
+            if (!delay_node && !move.isDrop()) {
+                continue;
+            }
             const auto original_end = moves.begin() + original_size;
             if (std::find(moves.begin(), original_end, move) == original_end) {
                 moves.push_back(move);
             }
         }
-        append_unpromoted_escapes(moves, pos.turn());
     }
 
-    void generate_escape_moves(Position& pos, std::vector<Move>& moves, const bool need_full_width, const Square last_to,
+    // Return whether the full set of escapes was requested or needed.
+    bool generate_escape_moves(Position& pos, std::vector<Move>& moves, const bool need_full_width, const Square last_to,
         const OslPieceNumberState* current_piece_numbers) {
         const bool delay_node = is_delay_escape_node(pos, last_to);
         std::array<ExtMove, kMoveBufferSize> buffer;
-        ExtMove* last = generateOslmateEscapeMoves(buffer.data(), pos, true, false);
+        ExtMove* last = generateOslmateEscapeMoves(buffer.data(), pos, true);
         moves.clear();
         moves.reserve(static_cast<size_t>(last - buffer.data()));
         for (ExtMove* it = buffer.data(); it != last; ++it) {
@@ -3848,9 +3493,15 @@ namespace {
         // before sorting; this is not an additional OSL sort phase.
         reorder_osl_numbered_escape_target_moves(current_piece_numbers, moves);
         sort_moves(pos, pos.turn(), moves);
-        if (need_full_width) {
-            append_full_width_escapes(pos, moves, current_piece_numbers);
+        if (!need_full_width && !moves.empty()) {
+            return false;
         }
+        // Without delay filtering, cheap generation omits only alternative drops.
+        if (delay_node || std::any_of(moves.begin(), moves.end(), [](Move move) { return move.isDrop(); })) {
+            append_additional_escapes(pos, moves, delay_node, current_piece_numbers);
+        }
+        append_unpromoted_escapes(moves, pos.turn());
+        return true;
     }
 
     bool oracle_traceable(const OracleState& oracle, const Color mover, const Move move) {
@@ -3884,7 +3535,8 @@ namespace {
         }
         const PieceType actual_from_type = pieceToPieceType(from_piece);
         if (move.isPromotion()) {
-            if (actual_from_type != move.pieceTypeFrom() || (actual_from_type & PTPromote)) {
+            if (actual_from_type != move.pieceTypeFrom() || (actual_from_type & PTPromote)
+                || !canPromote(us, from, to)) {
                 return false;
             }
         }
@@ -3926,7 +3578,8 @@ namespace {
         return oracle_file_step == candidate_file_step && oracle_rank_step == candidate_rank_step;
     }
 
-    Move adjust_oracle_attack_move(Position& pos, const Move oracle_move) {
+    Move adjust_oracle_attack_move(const Position& pos, const Move oracle_move,
+        const OslPieceNumberState* piece_numbers) {
         if (!oracle_move) {
             return Move::moveNone();
         }
@@ -3938,34 +3591,25 @@ namespace {
 
             adjusted = rebuild_oracle_move(pos, oracle_move.from(), oracle_move.to(), oracle_move.pieceTypeFrom(), oracle_move.isPromotion());
             const Piece from_piece = pos.piece(oracle_move.from());
-            if (pieceToPieceType(from_piece) != oracle_move.pieceTypeFrom() && isSlider(oracle_move.pieceTypeTo())) {
+            // OSL の hasLongMove は元の駒種で判定する。香成も移動元の補正対象。
+            const PieceType base_type = unpromote_piece_type(oracle_move.pieceTypeTo());
+            if (pieceToPieceType(from_piece) != oracle_move.pieceTypeFrom() && isSlider(base_type)) {
                 const Color mover = pos.turn();
-                Bitboard candidates = allZeroBB();
-                switch (unpromote_piece_type(oracle_move.pieceTypeTo())) {
-                case Rook:
-                    candidates = pos.bbOf(Rook, Dragon) & pos.bbOf(mover);
-                    break;
-                case Bishop:
-                    candidates = pos.bbOf(Bishop, Horse) & pos.bbOf(mover);
-                    break;
-                case Lance:
-                    candidates = pos.bbOf(Lance) & pos.bbOf(mover);
-                    break;
-                default:
-                    return Move::moveNone();
-                }
-
-                const Bitboard occupied = pos.occupiedBB();
+                const PieceType promoted = static_cast<PieceType>(base_type | PTPromote);
+                Bitboard candidates = pos.bbOf(base_type, promoted) & effect_set_at(pos, mover, oracle_move.to());
                 Square selected_from = SquareNum;
+                int selected_number = -1;
                 while (candidates.isAny()) {
                     const Square from = candidates.firstOneFromSQ11();
-                    const PieceType candidate_type = pieceToPieceType(pos.piece(from));
-                    if (!Position::attacksFrom(candidate_type, mover, from, occupied).isSet(oracle_move.to())) {
-                        continue;
-                    }
-                    selected_from = from;
-                    if (same_long_move_ray(oracle_move.to(), oracle_move.from(), from)) {
+                    // 飛角は同じ方向を優先し、なければ駒番号順の最後。香は最初の駒を選ぶ。
+                    if (base_type != Lance && same_long_move_ray(oracle_move.to(), oracle_move.from(), from)) {
+                        selected_from = from;
                         break;
+                    }
+                    const int number = piece_numbers ? piece_numbers->number_of_square(from) : osl_square_index(from);
+                    if (!isInSquare(selected_from) || (base_type == Lance ? number < selected_number : number > selected_number)) {
+                        selected_from = from;
+                        selected_number = number;
                     }
                 }
 
@@ -4009,17 +3653,21 @@ namespace {
     }
 
     // mate_in_1_only: 手数の上限まで攻め方の手が1手しか残っていない場合に、1手詰めだけを調べる
-    bool fixed_attack_after_immediate_test(Position& pos, const Color attack_color, Move& best_move,
+    // 証明に必要な手数の上界を返す。詰みを証明できなければ 0。
+    int fixed_attack_after_immediate_test(Position& pos, const Color attack_color, Move& best_move,
         Hand* proof_pieces, OslPieceNumberState* current_piece_numbers, const bool mate_in_1_only) {
         best_move = Move::moveNone();
-        // 固定深さ探索では不成の追加や並べ替えをせず、生成順に王手を調べる。
-        std::array<ExtMove, kMoveBufferSize> buffer;
-        const ExtMove* last = generateMoves<CheckAllOslmateFixedRaw>(buffer.data(), pos);
+        // 固定深さ探索では省略した不成の追加や DFPN の区間ソートを行わない。
+        FixedMoveVector<kMoveBufferSize> moves;
+        const CheckInfo ci(pos);
+        generate_raw_check_moves(pos, ci, moves, current_piece_numbers);
         const Hand attack_stand = pos.hand(attack_color);
-        for (const ExtMove* it = buffer.data(); it != last; ++it) {
-            const Move move = it->move;
+        for (const Move move : moves) {
+            if (mate_in_1_only && move.isDrop() && move.pieceTypeDropped() == Pawn) {
+                continue;
+            }
             StateInfo st;
-            pos.doMove(move, st);
+            pos.doMove(move, st, ci, pos.moveGivesCheck(move, ci));
 
             bool mated;
             if (mate_in_1_only) {
@@ -4027,8 +3675,7 @@ namespace {
                 // 呼び出し元の簡易1手詰め判定は自玉が王手のときに省略されるため、王手を回避しながら詰ます手もここで調べる。
                 // 自玉が王手にさらされる手は除く。
                 const Square attacker_king = pos.kingSquare(attack_color);
-                mated = !(move.isDrop() && move.pieceTypeDropped() == Pawn)
-                    && !(isInSquare(attacker_king) && effect_has_at(pos, oppositeColor(attack_color), attacker_king))
+                mated = !(isInSquare(attacker_king) && effect_has_at(pos, oppositeColor(attack_color), attacker_king))
                     && MoveList<LegalAll>(pos).size() == 0;
                 // 離れた王手では合駒がないことに依存するため、着手後の局面で証明駒を求める
                 if (mated && proof_pieces) {
@@ -4051,18 +3698,18 @@ namespace {
                     *proof_pieces = required_pieces_before_move(
                         *proof_pieces, complete_move_for_position(pos, move), attack_stand);
                 }
-                return true;
+                return mate_in_1_only ? 1 : 3;
             }
         }
-        return false;
+        return 0;
     }
 
-    bool fixed_attack_depth2_osl(Position& pos, const Color attack_color, Move& best_move,
+    int fixed_attack_depth2_osl(Position& pos, const Color attack_color, Move& best_move,
         Hand& proof_pieces, OslPieceNumberState* current_piece_numbers, const bool mate_in_1_only) {
         if (const Move mate1 = immediate_mate_move_in_1_osl(pos, current_piece_numbers)) {
             best_move = mate1;
             proof_pieces = fixed_attack_leaf_proof_pieces(mate1);
-            return true;
+            return 1;
         }
         return fixed_attack_after_immediate_test(pos, attack_color, best_move, &proof_pieces,
             current_piece_numbers, mate_in_1_only);
@@ -4073,13 +3720,25 @@ namespace {
 struct OslDfPn::Impl {
     DfpnTable table;
     DfpnPathTable path_table;
-    bool stop = false;
+    std::atomic<bool> stop{false};
+
+    struct SearchStopped {};
+    void check_stop() const {
+        if (stop.load(std::memory_order_relaxed)) {
+            throw SearchStopped();
+        }
+    }
     uint32_t max_search_node = std::numeric_limits<uint32_t>::max();
     int max_depth = 1600;
     int64_t draw_ply = INT_MAX;
     size_t hash_growth_limit = growth_limit_from_hash(64);
     Color root_attack_color = Black;
     bool has_search = false;
+    struct RootProof {
+        OslmateBoardKey key;
+        DfpnRecord record;
+    };
+    Optional<RootProof> root_proof;
 
     // 循環や証明手の欠落(-1)と区別し、手数上限による打ち切りだけは根まで伝える。
     static constexpr int kPvDepthLimit = -2;
@@ -4190,7 +3849,6 @@ struct OslDfPn::Impl {
         std::vector<PathEncoding> path_encodings;
         std::vector<Move> move_history;
         std::vector<PathRecord*> path_records;
-        std::unique_ptr<Position> root_position;
         Optional<OslPieceNumberState> piece_numbers;
         std::vector<OslPieceNumberState::Undo> piece_number_undos;
         std::vector<Key> board_index_history;
@@ -4217,8 +3875,7 @@ struct OslDfPn::Impl {
         PathRecord* returned_path_record = nullptr;
 
         SearchContext(const Impl& owner, const Position& pos, const uint32_t limit)
-            : root_position(std::make_unique<Position>(pos)),
-              piece_numbers(OslPieceNumberState::from_position(pos)),
+            : piece_numbers(OslPieceNumberState::from_position(pos)),
               node_limit(limit),
               max_game_ply(static_cast<int64_t>(pos.gamePly()) + owner.remaining_plies(pos)),
               attack_color(owner.root_attack_color) {
@@ -4265,11 +3922,8 @@ struct OslDfPn::Impl {
             PathEncoding path = path_encodings.back();
             path.pushMove(move);
             if (piece_numbers) {
-                OslPieceNumberState::Undo undo;
-                if (piece_numbers->apply_move(move, &undo)) {
-                    piece_number_undos.push_back(undo);
-                }
-                else {
+                piece_number_undos.emplace_back();
+                if (!piece_numbers->apply_move(move, &piece_number_undos.back())) {
                     piece_numbers.reset();
                     piece_number_undos.clear();
                 }
@@ -4414,8 +4068,21 @@ struct OslDfPn::Impl {
         return static_cast<int>(std::clamp<int64_t>(draw_ply - pos.gamePly(), 0, max_depth));
     }
 
-    bool has_pv_proof(const Position& pos) const {
-        return max_depth >= 3 && table.probe(pos, root_attack_color).proof_disproof.isCheckmateSuccess();
+    DfpnRecord probe_for_output(const Position& pos, const OslmateBoardKey& key, const Color attacker) const {
+        const auto stands = stand_pair(pos);
+        const int64_t remaining = draw_ply - pos.gamePly();
+        // OSL の hasCheckmateMove はルートで確定した初手を返す。置換表を引き直すと
+        // 持ち駒が異なる局面の証明が先に見つかり、初手や読み筋が変わることがある。
+        if (root_proof && root_proof->key == key && root_proof->record.stands == stands
+            && root_proof->record.proof_plies <= remaining) {
+            return root_proof->record;
+        }
+        return table.probe(key, stands, attacker, remaining);
+    }
+
+    bool has_pv_proof(const Position& pos, const OslmateBoardKey& keys) const {
+        return max_depth >= 3 && probe_for_output(pos, keys, root_attack_color)
+            .proof_disproof.isCheckmateSuccess();
     }
 
 
@@ -4433,28 +4100,30 @@ struct OslDfPn::Impl {
         Hand proof_pieces;
         // 3手目が手数の上限を超える場合は1手詰めだけを調べる。
         const bool mate_in_1_only = static_cast<int64_t>(pos.gamePly()) + 2 >= ctx.max_game_ply;
-        const bool mated = fixed_attack_depth2_osl(pos, ctx.attack_color, best_move, proof_pieces,
+        const int proof_plies = fixed_attack_depth2_osl(pos, ctx.attack_color, best_move, proof_pieces,
             ctx.piece_numbers ? &*ctx.piece_numbers : nullptr, mate_in_1_only);
         ++ctx.node_count;
-        if (!mated) {
+        if (!proof_plies) {
             return false;
         }
 
         record.proof_disproof = ProofDisproof::Checkmate();
         record.best_move = best_move;
+        record.proof_plies = proof_plies;
         record.node_count = saturate_sum(static_cast<uint64_t>(record.node_count) + 1, UINT32_MAX);
         record.proof_pieces_set = ProofPiecesType::Unset;
         record.setProofPieces(proof_pieces);
         return true;
     }
 
-    void probe_child(const SearchContext& ctx, const Color mover, const Move move, ChildState& child) const {
+    void probe_child(const SearchContext& ctx, const Position& pos, const Move move, ChildState& child) const {
+        const Color mover = pos.turn();
         const auto keys = board_keys_after_move(
             ctx.board_index_history.back(), ctx.board_secondary_history.back(), mover, move);
         child.board_index = keys.board_key;
         child.board_secondary = keys.board_secondary;
         child.stands = stand_pair_after_move(ctx.stand_history.back(), mover, move);
-        copy_record_to_child(child, table.probe(keys, child.stands, ctx.attack_color));
+        copy_record_to_child(child, table.probe(keys, child.stands, ctx.attack_color, draw_ply - pos.gamePly() - 1));
     }
 
     static bool try_fixed_escape(Position& pos, SearchContext& ctx, ChildState& child) {
@@ -4476,6 +4145,7 @@ struct OslDfPn::Impl {
             return false;
         }
         child.proof_pieces_type = ProofPiecesType::Proof;
+        child.proof_plies = 1;
         return true;
     }
 
@@ -4514,7 +4184,7 @@ struct OslDfPn::Impl {
         Key board_index, uint64_t board_secondary, OslPieceNumberState* piece_numbers);
     int pv_defense(Position& pos, PvDepthTable& pv_table, Move& best_move, int remaining,
         Key board_index, uint64_t board_secondary, OslPieceNumberState* piece_numbers);
-    void retrieve_pv(Position& pos, bool attack_node, bool proven, std::vector<u32>& pv);
+    void retrieve_pv(Position& pos, OslmateBoardKey keys, bool attack_node, bool proven, std::vector<u32>& pv);
 };
 
 void OslDfPn::Impl::store_dag_child(SearchContext& ctx, const ChildState& child, const Color turn) {
@@ -4600,6 +4270,7 @@ void OslDfPn::Impl::find_dag_source(const Key terminal_board_index, const uint64
 }
 
 ProofDisproof OslDfPn::Impl::attack(Position& pos, SearchContext& ctx, Threshold threshold, DfpnRecord* out_exact) {
+    check_stop();
     if (pos.gamePly() >= ctx.max_game_ply || osl_tree_depth_limit_reached(ctx)) {
         throw DepthLimitReached();
     }
@@ -4624,7 +4295,8 @@ ProofDisproof OslDfPn::Impl::attack(Position& pos, SearchContext& ctx, Threshold
     const Key current_board_index = ctx.board_index_history.back();
     const uint64_t current_secondary = ctx.board_secondary_history.back();
     const std::array<Hand, ColorNum> current_stands = ctx.stand_history.back();
-    DfpnRecord exact_record = table.probe({ current_board_index, current_secondary }, current_stands, ctx.attack_color);
+    DfpnRecord exact_record = table.probe({ current_board_index, current_secondary }, current_stands,
+        ctx.attack_color, draw_ply - pos.gamePly());
     const bool is_root = ctx.move_history.empty();
     if (exact_record.proof_disproof.isFinal()
         || (is_root && ctx.node_limit <= 50 && exact_record.node_count >= ctx.node_limit)) {
@@ -4649,8 +4321,7 @@ ProofDisproof OslDfPn::Impl::attack(Position& pos, SearchContext& ctx, Threshold
     run_gc_if_needed(ctx);
 
     std::vector<Move>& moves = ctx.moves_for_current_depth();
-    generate_check_moves(pos, moves, *ctx.root_position, ctx.move_history,
-        ctx.piece_numbers ? &*ctx.piece_numbers : nullptr);
+    generate_check_moves(pos, moves, ctx.piece_numbers ? &*ctx.piece_numbers : nullptr);
     if (moves.empty()) {
         exact_record.proof_disproof = !pos.inCheck() && has_pawn_drop_checkmate(pos, pos.turn())
             ? ProofDisproof::PawnCheckmate()
@@ -4661,7 +4332,7 @@ ProofDisproof OslDfPn::Impl::attack(Position& pos, SearchContext& ctx, Threshold
     }
     ActiveNodeScope active_node(ctx, exact_record, moves);
     const Square defender_king = pos.kingSquare(oppositeColor(ctx.attack_color));
-    const King8RuntimeInfo king8_info = reset_edge_from_liberty_runtime(defender_king, ctx.attack_color, king8_runtime_info_at(pos, ctx.attack_color));
+    const King8RuntimeInfo king8_info = reset_edge_from_liberty_runtime(king8_runtime_info_at(pos, ctx.attack_color));
     auto& children = active_node.prepare_children();
     uint32_t sum_frontier_proof = 0;
     uint32_t frontier_count = 0;
@@ -4671,9 +4342,9 @@ ProofDisproof OslDfPn::Impl::attack(Position& pos, SearchContext& ctx, Threshold
         if (exact_record.solved & child_bit(i)) {
             continue;
         }
-        probe_child(ctx, pos.turn(), child.move, child);
+        probe_child(ctx, pos, child.move, child);
         const bool estimate_child = child.pdp == ProofDisproof::Unknown();
-        if (estimate_child || !child.move.isCapture()) {
+        if (estimate_child || (!child.move.isCapture() && !child.pdp.isFinal())) {
             const int attack_support = effect_count(pos, ctx.attack_color, child.move.to()) + (child.move.isDrop() ? 1 : 0);
             const int defense_support = effect_count(pos, oppositeColor(ctx.attack_color), child.move.to());
             if (!child.move.isCapture()) {
@@ -4696,6 +4367,7 @@ ProofDisproof OslDfPn::Impl::attack(Position& pos, SearchContext& ctx, Threshold
         }
         else if (child.pdp.isCheckmateSuccess()) {
             exact_record.proof_disproof = child.pdp;
+            exact_record.proof_plies = child.proof_plies + 1;
             exact_record.best_move = child.move;
             exact_record.last_move = current_parent_move;
             accumulate_record_node_count(exact_record, node_count_org, ctx.node_count);
@@ -4714,7 +4386,9 @@ ProofDisproof OslDfPn::Impl::attack(Position& pos, SearchContext& ctx, Threshold
         else {
             find_child_dag_source(ctx, child, oppositeColor(ctx.attack_color));
         }
-        child.path_record = path_table.probe(child.board_index, child.board_secondary, child.stands[Black]);
+        if (!child.pdp.isFinal()) {
+            child.path_record = path_table.probe(child.board_index, child.board_secondary, child.stands[Black]);
+        }
     }
     // OSL defines PROOF_AVERAGE in dfpn.cc, so the widening adjustment uses
     // the average proof of frontier children.
@@ -4876,6 +4550,7 @@ ProofDisproof OslDfPn::Impl::attack(Position& pos, SearchContext& ctx, Threshold
         if (children[next_index].pdp.isCheckmateSuccess()) {
             result = children[next_index].pdp;
             exact_record.proof_disproof = result;
+            exact_record.proof_plies = children[next_index].proof_plies + 1;
             accumulate_record_node_count(exact_record, node_count_org, ctx.node_count);
             exact_record.setProofPieces(required_pieces_before_move(
                 children[next_index].proof_pieces,
@@ -4906,6 +4581,7 @@ ProofDisproof OslDfPn::Impl::attack(Position& pos, SearchContext& ctx, Threshold
 }
 
 ProofDisproof OslDfPn::Impl::defense(Position& pos, SearchContext& ctx, Threshold threshold, DfpnRecord* out_exact) {
+    check_stop();
     if (pos.gamePly() >= ctx.max_game_ply) {
         throw DepthLimitReached();
     }
@@ -4937,7 +4613,8 @@ ProofDisproof OslDfPn::Impl::defense(Position& pos, SearchContext& ctx, Threshol
     const Key current_board_index = ctx.board_index_history.back();
     const uint64_t current_secondary = ctx.board_secondary_history.back();
     const std::array<Hand, ColorNum> current_stands = ctx.stand_history.back();
-    DfpnRecord exact_record = table.probe({ current_board_index, current_secondary }, current_stands, ctx.attack_color);
+    DfpnRecord exact_record = table.probe({ current_board_index, current_secondary }, current_stands,
+        ctx.attack_color, draw_ply - pos.gamePly());
     if (exact_record.proof_disproof.isFinal()) {
         store_out_exact(out_exact, exact_record);
         return exact_record.proof_disproof;
@@ -4946,13 +4623,13 @@ ProofDisproof OslDfPn::Impl::defense(Position& pos, SearchContext& ctx, Threshol
     const Move current_parent_move = ctx.move_history.empty() ? Move::moveNone() : ctx.move_history.back();
     exact_record.proof_pieces_set = ProofPiecesType::Unset;
 
-    const Square delayed_to = update_delayed_to(pos, ctx.move_history, exact_record);
+    Optional<bool> simulation_suitable;
+    const Square delayed_to = update_delayed_to(pos, ctx.move_history, exact_record, &simulation_suitable);
     std::vector<Move>& moves = ctx.moves_for_current_depth();
-    generate_escape_moves(pos, moves, exact_record.need_full_width != 0, delayed_to,
+    const bool full_width = generate_escape_moves(pos, moves, exact_record.need_full_width != 0, delayed_to,
         ctx.piece_numbers ? &*ctx.piece_numbers : nullptr);
-    if (moves.empty() && exact_record.need_full_width == 0) {
+    if (full_width && exact_record.need_full_width == 0) {
         exact_record.need_full_width = 1;
-        append_full_width_escapes(pos, moves, ctx.piece_numbers ? &*ctx.piece_numbers : nullptr);
     }
     if (moves.empty()) {
         exact_record.proof_disproof = ProofDisproof::NoEscape();
@@ -4970,7 +4647,7 @@ ProofDisproof OslDfPn::Impl::defense(Position& pos, SearchContext& ctx, Threshol
         if (exact_record.solved & child_bit(i)) {
             continue;
         }
-        probe_child(ctx, pos.turn(), child.move, child);
+        probe_child(ctx, pos, child.move, child);
         if (child.pdp.isCheckmateSuccess()) {
             set_checkmate_child_in_defense(exact_record, child, i);
         }
@@ -4986,16 +4663,21 @@ ProofDisproof OslDfPn::Impl::defense(Position& pos, SearchContext& ctx, Threshol
                 sum_frontier_disproof += child.pdp.disproof;
             }
         }
-        if (!child.pdp.isCheckmateFail()) {
+        if (!child.pdp.isFinal()) {
             child.path_record = path_table.probe(child.board_index, child.board_secondary, child.stands[Black]);
             if (child_is_loop(child, current_path)) {
                 set_loop_detection_record(exact_record, path_record, current_path, out_exact);
                 return exact_record.proof_disproof;
             }
             if (kEnableGrandParentSimulation && child.pdp == ProofDisproof::Unknown()) {
-                grand_parent_simulation(pos, ctx, child);
-                if (child.pdp.isCheckmateSuccess()) {
-                    set_checkmate_child_in_defense(exact_record, child, i);
+                if (!simulation_suitable) {
+                    simulation_suitable = grand_parent_simulation_suitable(ctx.move_history);
+                }
+                if (*simulation_suitable) {
+                    grand_parent_simulation(pos, ctx, child);
+                    if (child.pdp.isCheckmateSuccess()) {
+                        set_checkmate_child_in_defense(exact_record, child, i);
+                    }
                 }
             }
         }
@@ -5240,6 +4922,7 @@ ProofDisproof OslDfPn::Impl::defense(Position& pos, SearchContext& ctx, Threshol
 
 void OslDfPn::Impl::proof_oracle_attack(Position& pos, const OracleState& oracle, SearchContext& ctx,
     int proof_limit, DfpnRecord& out_record) {
+    check_stop();
     if (pos.gamePly() >= ctx.max_game_ply || osl_tree_depth_limit_reached(ctx)) {
         throw DepthLimitReached();
     }
@@ -5265,7 +4948,8 @@ void OslDfPn::Impl::proof_oracle_attack(Position& pos, const OracleState& oracle
     const Key oracle_current_board_index = ctx.board_index_history.back();
     const uint64_t oracle_current_secondary = ctx.board_secondary_history.back();
     const auto current_stands = stand_pair(pos);
-    DfpnRecord record = table.probe({ oracle_current_board_index, oracle_current_secondary }, current_stands, ctx.attack_color);
+    DfpnRecord record = table.probe({ oracle_current_board_index, oracle_current_secondary }, current_stands,
+        ctx.attack_color, draw_ply - pos.gamePly());
     if (record.proof_disproof.isFinal()) {
         out_record = record;
         return;
@@ -5286,7 +4970,8 @@ void OslDfPn::Impl::proof_oracle_attack(Position& pos, const OracleState& oracle
         return;
     }
 
-    const Move check_move = adjust_oracle_attack_move(pos, oracle_record.best_move);
+    const Move check_move = adjust_oracle_attack_move(pos, oracle_record.best_move,
+        ctx.piece_numbers ? &*ctx.piece_numbers : nullptr);
     const Color mover = pos.turn();
     if (!is_osl_normal_move(check_move) || !oracle_traceable(oracle, mover, check_move)) {
         out_record = record;
@@ -5298,20 +4983,18 @@ void OslDfPn::Impl::proof_oracle_attack(Position& pos, const OracleState& oracle
     oracle_moves.push_back(check_move);
     ActiveNodeScope oracle_active_node(ctx, record, oracle_moves);
 
-    const Move complete_move = complete_move_for_position(pos, check_move);
-    const auto child_keys = board_keys_after_move(oracle_current_board_index, oracle_current_secondary, mover, complete_move);
+    const auto child_keys = board_keys_after_move(oracle_current_board_index, oracle_current_secondary, mover, check_move);
     const Key child_board_index = child_keys.board_key;
     const uint64_t child_board_secondary = child_keys.board_secondary;
-    const auto child_stands = stand_pair_after_move(ctx.stand_history.back(), mover, complete_move);
+    const auto child_stands = stand_pair_after_move(ctx.stand_history.back(), mover, check_move);
 
-    DfpnRecord child_exact = table.probe(child_keys, child_stands, ctx.attack_color);
-    const PathRecord* child_path = path_table.probe(child_board_index, child_board_secondary, child_stands[Black]);
-    if (child_is_loop(check_move, child_exact.proof_disproof, child_path, current_path)) {
-        out_record = record;
-        return;
-    }
-
+    DfpnRecord child_exact = table.probe(child_keys, child_stands, ctx.attack_color, draw_ply - pos.gamePly() - 1);
     if (!child_exact.proof_disproof.isFinal()) {
+        const PathRecord* child_path = path_table.probe(child_board_index, child_board_secondary, child_stands[Black]);
+        if (child_is_loop(check_move, child_exact.proof_disproof, child_path, current_path)) {
+            out_record = record;
+            return;
+        }
         const OracleState child_oracle = oracle_state_after_move(oracle, mover, check_move);
         ChildMoveScope child_move(pos, ctx, check_move, child_board_index, child_board_secondary, child_stands, true);
         proof_oracle_defense(pos, child_oracle, ctx, proof_limit, child_exact);
@@ -5332,19 +5015,21 @@ void OslDfPn::Impl::proof_oracle_attack(Position& pos, const OracleState& oracle
 
     record.stands = current_stands;
     record.proof_disproof = child_exact.proof_disproof;
+    record.proof_plies = child_exact.proof_plies + 1;
     record.best_move = check_move;
     record.last_move = current_parent_move;
     accumulate_record_node_count(record, node_count_org, ctx.node_count);
     record.proof_pieces_set = ProofPiecesType::Unset;
     record.setProofPieces(required_pieces_before_move(
         child_exact.proof_pieces,
-        complete_move, record.stands[ctx.attack_color]));
+        check_move, record.stands[ctx.attack_color]));
     commit_record(pos, oracle_current_board_index, oracle_current_secondary, record);
     out_record = record;
 }
 
 void OslDfPn::Impl::proof_oracle_defense(Position& pos, const OracleState& oracle, SearchContext& ctx,
     int proof_limit, DfpnRecord& out_record) {
+    check_stop();
     if (pos.gamePly() >= ctx.max_game_ply || osl_tree_depth_limit_reached(ctx)) {
         throw DepthLimitReached();
     }
@@ -5379,7 +5064,8 @@ void OslDfPn::Impl::proof_oracle_defense(Position& pos, const OracleState& oracl
     const uint64_t oracle_current_secondary = ctx.board_secondary_history.back();
     const auto current_stands = stand_pair(pos);
     DfpnRecord exact_record = table.probe(
-        { oracle_current_board_index, oracle_current_secondary }, current_stands, ctx.attack_color);
+        { oracle_current_board_index, oracle_current_secondary }, current_stands, ctx.attack_color,
+        draw_ply - pos.gamePly());
     if (exact_record.proof_disproof.isFinal()) {
         out_record = exact_record;
         return;
@@ -5415,12 +5101,13 @@ void OslDfPn::Impl::proof_oracle_defense(Position& pos, const OracleState& oracl
             continue;
         }
         const Move complete_move = complete_move_for_position(pos, child.move);
-        probe_child(ctx, pos.turn(), complete_move, child);
+        probe_child(ctx, pos, complete_move, child);
         if (child.pdp.isCheckmateSuccess()
             || (exact_record.node_count == 0 && child.node_count == 0
                 && static_cast<int64_t>(pos.gamePly()) + 1 < ctx.max_game_ply
                 && try_fixed_escape(pos, ctx, child))) {
             set_checkmate_child_in_defense(exact_record, child, i);
+            continue;
         }
 
         if (child.pdp.isCheckmateFail()) {
@@ -5561,9 +5248,6 @@ void OslDfPn::Impl::blocking_simulation(Position& pos, SearchContext& ctx, const
 }
 
 void OslDfPn::Impl::grand_parent_simulation(Position& pos, SearchContext& ctx, ChildState& child) {
-    if (!grand_parent_simulation_suitable(ctx.move_history)) {
-        return;
-    }
     assert(child.pdp == ProofDisproof::Unknown());
 
     if (ctx.active_nodes.size() < 3) {
@@ -5609,8 +5293,7 @@ int OslDfPn::Impl::pv_attack(Position& pos, PvDepthTable& pv_table, Move& best_m
     if (remaining <= 0) {
         return pv_table.proven && pos.gamePly() < draw_ply ? -1 : kPvDepthLimit;
     }
-    // 読み筋の初手候補は局面から決めた駒番号順で調べ、以降の探索には履歴の駒番号を使う。
-    if (const Move mate1 = immediate_mate_move_in_1_osl(pos)) {
+    if (const Move mate1 = immediate_mate_move_in_1_osl(pos, piece_numbers)) {
         pv_table.store(board_index, board_secondary, pos.hand(Black), 1, mate1);
         best_move = mate1;
         return 1;
@@ -5619,8 +5302,7 @@ int OslDfPn::Impl::pv_attack(Position& pos, PvDepthTable& pv_table, Move& best_m
         // 証明済みなら探索深さの端でも3手詰めを確認できる。引き分け手数は超えない。
         const bool mate_in_1_only = remaining < 3
             && (!pv_table.proven || static_cast<int64_t>(pos.gamePly()) + 2 >= draw_ply);
-        if (fixed_attack_after_immediate_test(pos, mover, best_move, nullptr, piece_numbers, mate_in_1_only)) {
-            const int depth = mate_in_1_only ? 1 : 3;
+        if (const int depth = fixed_attack_after_immediate_test(pos, mover, best_move, nullptr, piece_numbers, mate_in_1_only)) {
             pv_table.store(board_index, board_secondary, pos.hand(Black), depth, best_move);
             return depth;
         }
@@ -5630,7 +5312,7 @@ int OslDfPn::Impl::pv_attack(Position& pos, PvDepthTable& pv_table, Move& best_m
         }
     }
 
-    const DfpnRecord record = table.probe({ board_index, board_secondary }, stand_pair(pos), mover);
+    const DfpnRecord record = probe_for_output(pos, { board_index, board_secondary }, mover);
     if (!record.proof_disproof.isCheckmateSuccess()) {
         return !pv_table.proven && !record.proof_disproof.isFinal() ? kPvUnresolved : -1;
     }
@@ -5648,27 +5330,27 @@ int OslDfPn::Impl::pv_attack(Position& pos, PvDepthTable& pv_table, Move& best_m
 
     pv_table.store(board_index, board_secondary, pos.hand(Black), -1, Move::moveNone());
     const auto keys = board_keys_after_move(board_index, board_secondary, mover, record.best_move);
-    const auto child_stands = stand_pair_after_move(stand_pair(pos), mover, record.best_move);
-    OslPieceNumberState::Undo piece_undo;
-    const bool piece_ok = piece_numbers && piece_numbers->apply_move(record.best_move, &piece_undo);
     StateInfo st;
     pos.doMove(record.best_move, st);
+    const auto child_stands = stand_pair(pos);
     assert(keys == make_oslmate_board_key(pos));
-    DfpnRecord child_record = table.probe(keys, child_stands, mover);
+    DfpnRecord child_record = table.probe(keys, child_stands, mover, draw_ply - pos.gamePly());
     if (!child_record.proof_disproof.isCheckmateSuccess()) {
         const auto oracle = oracle_state_from_current_node(keys.board_key, keys.board_secondary, child_stands);
         child_record = find_proof_oracle(oracle, mover, record.best_move);
     }
     int depth = -1;
-    if (child_record.proof_disproof.isCheckmateSuccess()) {
+    if (child_record.proof_disproof.isCheckmateSuccess() && child_record.proof_plies <= draw_ply - pos.gamePly()) {
+        OslPieceNumberState::Undo piece_undo;
+        const bool piece_ok = piece_numbers && piece_numbers->apply_move(record.best_move, &piece_undo);
         Move child_best;
         depth = pv_defense(pos, pv_table, child_best, remaining - 1,
             keys.board_key, keys.board_secondary, piece_ok ? piece_numbers : nullptr);
+        if (piece_ok) {
+            piece_numbers->undo_move(piece_undo);
+        }
     }
     pos.undoMove(record.best_move);
-    if (piece_ok) {
-        piece_numbers->undo_move(piece_undo);
-    }
     if (depth < 0) {
         return depth == kPvDepthLimit ? kPvDepthLimit : 0;
     }
@@ -5704,13 +5386,14 @@ int OslDfPn::Impl::pv_defense(Position& pos, PvDepthTable& pv_table, Move& best_
         return 0;
     }
 
+    const CheckInfo ci(pos);
     int result = 0;
     for (size_t i = 0; i < moves.size(); ++i) {
         const Move move = moves[i];
         const Color mover = pos.turn();
         const auto keys = board_keys_after_move(board_index, board_secondary, mover, move);
         StateInfo st;
-        pos.doMove(move, st);
+        pos.doMove(move, st, ci, pos.moveGivesCheck(move, ci));
         assert(keys == make_oslmate_board_key(pos));
         const bool expect_more = i == 0 || pv_table.expect_more_depth(
             oppositeColor(mover), keys.board_key, keys.board_secondary, pos.hand(Black), result);
@@ -5755,7 +5438,7 @@ int OslDfPn::Impl::pv_defense(Position& pos, PvDepthTable& pv_table, Move& best_
     return result;
 }
 
-void OslDfPn::Impl::retrieve_pv(Position& pos, const bool attack_node, const bool proven,
+void OslDfPn::Impl::retrieve_pv(Position& pos, OslmateBoardKey keys, const bool attack_node, const bool proven,
     std::vector<u32>& pv) {
     pv.clear();
     const int limit = remaining_plies(pos);
@@ -5766,7 +5449,6 @@ void OslDfPn::Impl::retrieve_pv(Position& pos, const bool attack_node, const boo
     std::vector<StateInfo> states;
     states.reserve(static_cast<size_t>(limit));
 
-    auto keys = make_oslmate_board_key(pos);
     Optional<OslPieceNumberState> piece_numbers = OslPieceNumberState::from_position(pos);
     for (int i = 0; i < limit; ++i) {
         Move next;
@@ -5847,8 +5529,9 @@ static OslDfPn::Result to_dfpn_result(const ProofDisproof& pdp) {
 }
 
 void OslDfPn::reset_search_state() {
-    impl_->stop = false;
+    impl_->stop.store(false, std::memory_order_relaxed);
     impl_->has_search = false;
+    impl_->root_proof.reset();
     impl_->root_attack_color = Black;
     impl_->table.reset_for_new_search(impl_->hash_growth_limit);
     impl_->path_table.reset_for_new_search(impl_->hash_growth_limit);
@@ -5856,11 +5539,17 @@ void OslDfPn::reset_search_state() {
     result_ = Unknown;
 }
 
+static bool has_defender_king(const Position& pos, const bool is_or_node) {
+    // 片玉詰将棋では攻め方の玉を省略できる。
+    const Color defender = is_or_node ? oppositeColor(pos.turn()) : pos.turn();
+    return pos.kingSquare(defender) != SquareNum;
+}
+
 bool OslDfPn::begin_search(const Position& pos, const bool is_or_node) {
     reset_search_state();
     impl_->root_attack_color = is_or_node ? pos.turn() : oppositeColor(pos.turn());
     impl_->has_search = true;
-    return impl_->max_search_node != 0;
+    return has_defender_king(pos, is_or_node) && impl_->max_search_node != 0;
 }
 
 bool OslDfPn::dfpn(Position& pos) {
@@ -5874,19 +5563,27 @@ bool OslDfPn::dfpn(Position& pos) {
 
     while (true) {
         Impl::SearchContext ctx(*impl_, pos, limit);
-
+        DfpnRecord root(pos);
         try {
-            result = impl_->attack(pos, ctx, { kRootProofTolerance, kRootDisproofTolerance });
+            result = impl_->attack(pos, ctx, { kRootProofTolerance, kRootDisproofTolerance }, &root);
         }
         catch (const DepthLimitReached&) {
             result = ProofDisproof::Unknown();
         }
+        catch (const Impl::SearchStopped&) {
+            searchedNode += ctx.node_count;
+            return false;
+        }
         if (ctx.returned_path_record && ctx.returned_path_record->hasTwin(ctx.path_encodings.front())) {
             result = ProofDisproof::LoopDetection();
         }
+        if (result.isCheckmateSuccess()) {
+            impl_->root_proof = Impl::RootProof{
+                { ctx.board_index_history.front(), ctx.board_secondary_history.front() }, root };
+        }
 
         searchedNode += ctx.node_count;
-        if (result.isFinal() || limit >= impl_->max_search_node || impl_->stop) {
+        if (result.isFinal() || limit >= impl_->max_search_node) {
             break;
         }
         impl_->path_table.clear();
@@ -5901,38 +5598,38 @@ bool OslDfPn::dfpn_andnode(Position& pos) {
         return false;
     }
     ProofDisproof result = ProofDisproof::Unknown();
-    // ルートの受けを1回探索する。深さ制限で打ち切られた場合も探索ノード数を集計し、falseを返す
-    const auto search_defense = [&]() {
-        Impl::SearchContext ctx(*impl_, pos, impl_->max_search_node);
-        bool completed = true;
-        try {
-            result = impl_->defense(pos, ctx, { kRootProofTolerance, kRootDisproofTolerance });
+    Impl::SearchContext ctx(*impl_, pos, impl_->max_search_node);
+    const Threshold threshold{ kRootProofTolerance, kRootDisproofTolerance };
+    try {
+        // OSL の hasEscapeMove と同じく、全幅で読み直すときもノード数を引き継ぐ。
+        // 応手なしの場合は置換表に保存されないため、ルートから直接結果を受け取る。
+        DfpnRecord root(pos);
+        result = impl_->defense(pos, ctx, threshold, &root);
+        if (root.need_full_width) {
+            result = impl_->defense(pos, ctx, threshold);
         }
-        catch (const DepthLimitReached&) {
-            result = ProofDisproof::Unknown();
-            completed = false;
-        }
-        searchedNode += ctx.node_count;
-        return completed;
-    };
-    if (search_defense()) {
-        const DfpnRecord* root = impl_->table.exact(make_oslmate_board_key(pos), pos.hand(Black));
-        if (root && root->need_full_width) {
-            // OSL hasEscapeMove clears only the root tree node before retrying
-            // a root defense that requested full-width escape generation.
-            search_defense();
+        if (ctx.returned_path_record && ctx.returned_path_record->hasTwin(ctx.path_encodings.front())) {
+            result = ProofDisproof::LoopDetection();
         }
     }
+    catch (const DepthLimitReached&) {
+        result = ProofDisproof::Unknown();
+    }
+    catch (const Impl::SearchStopped&) {
+        searchedNode = ctx.node_count;
+        return false;
+    }
+    searchedNode = ctx.node_count;
     result_ = to_dfpn_result(result);
     return result.isCheckmateSuccess();
 }
 
 void OslDfPn::dfpn_stop(const bool stop) {
-    impl_->stop = stop;
+    impl_->stop.store(stop, std::memory_order_relaxed);
 }
 
 Move OslDfPn::dfpn_move(Position& pos) {
-    return impl_->table.probe(pos, impl_->root_attack_color).best_move;
+    return impl_->probe_for_output(pos, make_oslmate_board_key(pos), impl_->root_attack_color).best_move;
 }
 
 ProofDisproof OslDfPn::dfpn_probe(Position& pos, Move* best_move) {
@@ -5982,15 +5679,24 @@ void OslDfPn::get_pv(Position& pos, std::vector<u32>& pv) {
 }
 
 void OslDfPn::get_pv(Position& pos, const bool is_or_node, std::vector<u32>& pv) {
-    impl_->retrieve_pv(pos, is_or_node, impl_->has_pv_proof(pos), pv);
+    if (!has_defender_king(pos, is_or_node)) {
+        pv.clear();
+        return;
+    }
+    const auto keys = make_oslmate_board_key(pos);
+    impl_->retrieve_pv(pos, keys, is_or_node, impl_->has_pv_proof(pos, keys), pv);
 }
 
 int OslDfPn::pv_depth(Position& pos, const bool is_or_node) {
-    const bool proven = impl_->has_pv_proof(pos);
+    if (!has_defender_king(pos, is_or_node)) {
+        return -1;
+    }
+    const auto keys = make_oslmate_board_key(pos);
+    const bool proven = impl_->has_pv_proof(pos, keys);
     if (!proven && !is_or_node) {
         // 未確定の応手では、詰みまで復元できた手順だけを数える。
         std::vector<u32> pv;
-        impl_->retrieve_pv(pos, false, false, pv);
+        impl_->retrieve_pv(pos, keys, false, false, pv);
         if (!pv.empty()) {
             return static_cast<int>(pv.size());
         }
@@ -5998,7 +5704,6 @@ int OslDfPn::pv_depth(Position& pos, const bool is_or_node) {
     }
     OslDfPn::Impl::PvDepthTable table(proven);
     Move best;
-    const auto keys = make_oslmate_board_key(pos);
     const int limit = impl_->remaining_plies(pos);
     Optional<OslPieceNumberState> piece_numbers = OslPieceNumberState::from_position(pos);
     const int depth = is_or_node
