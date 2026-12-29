@@ -40,7 +40,7 @@ jobs:
           TWINE_USERNAME: ${{ secrets.PYPI_USERNAME }}
           TWINE_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
         run: twine upload dist/*
-  deploy-manylinux_2_24:
+  deploy-manylinux2014:
     runs-on: ubuntu-22.04
     strategy:
       matrix:
@@ -60,9 +60,9 @@ jobs:
         run: |
           export PYTHON_BIN="/opt/python/${{ matrix.python-version }}/bin"
           docker run --rm -v $(pwd):/work \
-            -w /work quay.io/pypa/manylinux_2_24_x86_64 \
+            -w /work quay.io/pypa/manylinux2014_x86_64 \
             /bin/sh -c "\
-              $PYTHON_BIN/pip install numpy 'Cython<3.1' && \
+              $PYTHON_BIN/pip install setuptools wheel numpy 'Cython<3.1' && \
               $PYTHON_BIN/python setup.py bdist_wheel && \
               cd dist && auditwheel repair *.whl"
       - name: Publish

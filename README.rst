@@ -41,6 +41,7 @@ cshogiは、盤面管理、合法手生成、指し手の検証、USIプロト�
 ------
 
 * Python 3.10以上とCython 0.29以上をサポート
+* macOSでは14.0（Sonoma）以上が必要です。ソースからのビルドにはXcode 15以上のコマンドラインツールを使用してください。
 
 * IPython/Jupyter Notebookと統合
 

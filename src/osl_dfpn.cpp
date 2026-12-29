@@ -9,32 +9,8 @@
 #include <forward_list>
 #include <limits>
 #include <memory>
-#if defined(__has_include)
-#if __has_include(<memory_resource>)
 #include <memory_resource>
-#endif
-#endif
-#ifndef CSHOGI_OSL_DFPN_HAS_PMR
-#if defined(__cpp_lib_memory_resource) && !defined(__APPLE__)
-#define CSHOGI_OSL_DFPN_HAS_PMR 1
-#else
-#define CSHOGI_OSL_DFPN_HAS_PMR 0
-#endif
-#endif
-#ifndef CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL
-#if defined(__has_include)
-#if __has_include(<optional>)
-#define CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL 1
-#else
-#define CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL 0
-#endif
-#else
-#define CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL 0
-#endif
-#endif
-#if CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL
 #include <optional>
-#endif
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -88,54 +64,6 @@ namespace {
     constexpr bool kEnableBlockingVerify = true;
     constexpr bool kEnableBlockingSimulation = true;
     constexpr bool kEnableGrandParentSimulation = true;
-
-#if CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL
-    template <typename T>
-    using Optional = std::optional<T>;
-    constexpr std::nullopt_t null_optional = std::nullopt;
-#else
-    struct NullOptional {};
-    constexpr NullOptional null_optional{};
-
-    template <typename T>
-    class Optional {
-    public:
-        Optional() : has_value_(false), value_() {}
-        Optional(NullOptional) : has_value_(false), value_() {}
-        Optional(const T& value) : has_value_(true), value_(value) {}
-        Optional(T&& value) : has_value_(true), value_(std::move(value)) {}
-
-        Optional& operator=(NullOptional) {
-            has_value_ = false;
-            return *this;
-        }
-
-        Optional& operator=(const T& value) {
-            value_ = value;
-            has_value_ = true;
-            return *this;
-        }
-
-        Optional& operator=(T&& value) {
-            value_ = std::move(value);
-            has_value_ = true;
-            return *this;
-        }
-
-        void reset() { has_value_ = false; }
-
-        explicit operator bool() const { return has_value_; }
-
-        T& operator*() { return value_; }
-        const T& operator*() const { return value_; }
-        T* operator->() { return &value_; }
-        const T* operator->() const { return &value_; }
-
-    private:
-        bool has_value_;
-        T value_;
-    };
-#endif
 
     template <size_t Capacity>
     class FixedMoveVector {
@@ -488,10 +416,10 @@ namespace {
     Hand hand_max(const Hand& lhs, const Hand& rhs);
     void add_monopolized_pieces(const Hand& them, const Hand& max, Hand& out);
     bool has_unblockable_effect_to_king(PieceType piece_type, Color attack_color, Square from, Square king);
-    Optional<Square> offset_square(Square sq, int file_delta, int rank_delta);
+    std::optional<Square> offset_square(Square sq, int file_delta, int rank_delta);
     int orient_for_attacker(Color attacker, int delta);
     Bitboard pinned_pieces_of(const Position& pos, Color pinned_color);
-    Optional<Square> king8_square(Square king, int dir_index, Color attack_color);
+    std::optional<Square> king8_square(Square king, int dir_index, Color attack_color);
     King8RuntimeInfo king8_runtime_info_at(const Position& pos, Color attack_color);
     ProofDisproof fixed_attack_estimation_zero(const Position& pos, const Color attack_color);
     bool immediate_can_checkmate_drop_ptype(PieceType piece_type, int dir_index, uint8_t liberty_mask);
@@ -1309,13 +1237,9 @@ namespace {
     // プールを各表に持たせ、表を破棄するまでアロケータを有効に保つ。
     template <typename Record>
     struct RecordTable {
-#if CSHOGI_OSL_DFPN_HAS_PMR
         // MSVC で巨大なバケット配列まで複数個まとめて確保されるのを防ぐ。
         std::pmr::unsynchronized_pool_resource pool{ std::pmr::pool_options{ 0, 256 } };
         std::pmr::unordered_map<OslmateBoardKey, std::pmr::forward_list<Record>, OslmateBoardKeyHash> table_{ &pool };
-#else
-        std::unordered_map<OslmateBoardKey, std::forward_list<Record>, OslmateBoardKeyHash> table_;
-#endif
     };
 
     class DfpnTable : private RecordTable<DfpnRecord> {
@@ -1678,7 +1602,7 @@ namespace {
     }
 
     Square update_delayed_to(const Position& pos, const std::vector<Move>& move_history, DfpnRecord& record,
-        Optional<bool>* simulation_suitable = nullptr) {
+        std::optional<bool>* simulation_suitable = nullptr) {
         const Square king = pos.kingSquare(pos.turn());
         if (record.last_to == SquareNum) {
             const bool suitable = grand_parent_simulation_suitable(move_history);
@@ -1790,11 +1714,11 @@ namespace {
         return file == File1 || file == File9 || rank == Rank1 || rank == Rank9;
     }
 
-    Optional<Square> offset_square(const Square sq, const int file_delta, const int rank_delta) {
+    std::optional<Square> offset_square(const Square sq, const int file_delta, const int rank_delta) {
         const int file = static_cast<int>(makeFile(sq)) + file_delta;
         const int rank = static_cast<int>(makeRank(sq)) + rank_delta;
         if (!isInSquare(static_cast<File>(file), static_cast<Rank>(rank))) {
-            return null_optional;
+            return std::nullopt;
         }
         return makeSquare(static_cast<File>(file), static_cast<Rank>(rank));
     }
@@ -1817,9 +1741,9 @@ namespace {
                          [1 - orient_for_attacker(attacker, file_delta)];
     }
 
-    Optional<Square> king8_square(const Square king, const int dir_index, const Color attack_color) {
+    std::optional<Square> king8_square(const Square king, const int dir_index, const Color attack_color) {
         static const auto neighbors = [] {
-            std::array<std::array<Optional<Square>, 8>, SquareNum + 1> table{};
+            std::array<std::array<std::optional<Square>, 8>, SquareNum + 1> table{};
             for (int k = 0; k < SquareNum; ++k) {
                 for (size_t d = 0; d < kDirFileDelta.size(); ++d) {
                     table[k][d] = offset_square(static_cast<Square>(k), -kDirFileDelta[d], -kDirRankDelta[d]);
@@ -2513,7 +2437,7 @@ namespace {
 
         const Color defense_color = oppositeColor(attack_color);
 
-        const auto rejects_by_escape_square = [&](const Optional<Square>& pos2) {
+        const auto rejects_by_escape_square = [&](const std::optional<Square>& pos2) {
             if (!pos2) {
                 return false;
             }
@@ -2958,10 +2882,10 @@ namespace {
             PieceInfo captured_before{};
         };
 
-        static Optional<OslPieceNumberState> from_position(const Position& position) {
+        static std::optional<OslPieceNumberState> from_position(const Position& position) {
             OslPieceNumberState state;
             if (!state.initialize(position)) {
-                return null_optional;
+                return std::nullopt;
             }
             return state;
         }
@@ -3156,8 +3080,8 @@ namespace {
     Move immediate_mate_move_by_osl_move_candidates(Position& pos, const Color attack_color,
         const Square target_king, const King8RuntimeInfo& king8_info,
         const OslPieceNumberState* current_piece_numbers) {
-        Optional<std::array<int, SquareNum>> board_order;
-        Optional<Bitboard> pinned_attack;
+        std::optional<std::array<int, SquareNum>> board_order;
+        std::optional<Bitboard> pinned_attack;
         const auto try_move = [&](const Move move, const int dir_index) -> Move {
             const auto& effect = check_effect_masks(move.pieceTypeTo(), dir_index).adjacent;
             if (!effect.has_effect || (king8_info.liberty & effect.uncovered) != 0) {
@@ -3761,7 +3685,7 @@ struct OslDfPn::Impl {
         OslmateBoardKey key;
         DfpnRecord record;
     };
-    Optional<RootProof> root_proof;
+    std::optional<RootProof> root_proof;
 
     // 循環や証明手の欠落(-1)と区別し、手数上限による打ち切りだけは根まで伝える。
     static constexpr int kPvDepthLimit = -2;
@@ -3856,20 +3780,16 @@ struct OslDfPn::Impl {
         }
 
     private:
-#if CSHOGI_OSL_DFPN_HAS_PMR
         // PV の復元中は削除しないため、終了時に一括で解放する。
         std::pmr::monotonic_buffer_resource pool_;
         std::pmr::unordered_map<OslmateBoardKey, std::pmr::forward_list<PvDepthEntry>, OslmateBoardKeyHash> depth_index_{ &pool_ };
-#else
-        std::unordered_map<OslmateBoardKey, std::forward_list<PvDepthEntry>, OslmateBoardKeyHash> depth_index_;
-#endif
     };
 
     struct SearchContext {
         std::vector<PathEncoding> path_encodings;
         std::vector<Move> move_history;
         std::vector<PathRecord*> path_records;
-        Optional<OslPieceNumberState> piece_numbers;
+        std::optional<OslPieceNumberState> piece_numbers;
         std::vector<OslPieceNumberState::Undo> piece_number_undos;
         std::vector<Key> board_index_history;
         std::vector<uint64_t> board_secondary_history;
@@ -3887,10 +3807,8 @@ struct OslDfPn::Impl {
         std::vector<ActiveNode> active_nodes;
         std::vector<std::vector<Move>> move_scratch;
         std::vector<std::vector<ChildState>> child_scratch;
-#if CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL
         // 子の探索で拡張しても親の CheckInfo を参照できるようにする。
         std::deque<std::optional<CheckInfo>> escape_checks;
-#endif
         // ノード上限を超えて応手を展開することがあるため、上限(uint32_t)付近でも溢れないよう64ビットで数える
         uint64_t node_count = 0;
         uint32_t node_limit;
@@ -4162,7 +4080,6 @@ struct OslDfPn::Impl {
     }
 
     static bool try_fixed_escape(Position& pos, SearchContext& ctx, ChildState& child, const CheckInfo*& ci) {
-#if CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL
         if (!ci) {
             const size_t depth = ctx.move_history.size() / 2;
             if (ctx.escape_checks.size() <= depth) {
@@ -4170,15 +4087,10 @@ struct OslDfPn::Impl {
             }
             ci = &ctx.escape_checks[depth].emplace(pos);
         }
-#endif
         OslPieceNumberState::Undo undo;
         const bool applied = ctx.piece_numbers && ctx.piece_numbers->apply_move(child.move, &undo);
         StateInfo st;
-#if CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL
         pos.doMove(child.move, st, *ci, pos.moveGivesCheck(child.move, *ci));
-#else
-        pos.doMove(child.move, st);
-#endif
         assert(make_oslmate_board_key(child.board_index, child.board_secondary) == make_oslmate_board_key(pos));
         child.pdp = fixed_escape_by_move_zero(pos, ctx.attack_color, child.best_reply, child.proof_pieces,
             applied ? &*ctx.piece_numbers : nullptr);
@@ -4671,7 +4583,7 @@ ProofDisproof OslDfPn::Impl::defense(Position& pos, SearchContext& ctx, Threshol
     const Move current_parent_move = ctx.move_history.empty() ? Move::moveNone() : ctx.move_history.back();
     exact_record.proof_pieces_set = ProofPiecesType::Unset;
 
-    Optional<bool> simulation_suitable;
+    std::optional<bool> simulation_suitable;
     const Square delayed_to = update_delayed_to(pos, ctx.move_history, exact_record, &simulation_suitable);
     std::vector<Move>& moves = ctx.moves_for_current_depth();
     const bool full_width = generate_escape_moves(pos, moves, exact_record.need_full_width != 0, delayed_to,
@@ -4843,7 +4755,7 @@ ProofDisproof OslDfPn::Impl::defense(Position& pos, SearchContext& ctx, Threshol
 
         if (false_branch_candidate) {
             exact_record.false_branch = true;
-            Optional<OslmatePositionKey> goal;
+            std::optional<OslmatePositionKey> goal;
             for (size_t i = 0; i < children.size(); ++i) {
                 if (!target[i]) {
                     continue;
@@ -5503,7 +5415,7 @@ void OslDfPn::Impl::retrieve_pv(Position& pos, OslmateBoardKey keys, const bool 
     pv_states.clear();
     pv_states.reserve(static_cast<size_t>(limit));
 
-    Optional<OslPieceNumberState> piece_numbers = OslPieceNumberState::from_position(pos);
+    std::optional<OslPieceNumberState> piece_numbers = OslPieceNumberState::from_position(pos);
     for (int i = 0; i < limit; ++i) {
         Move next;
         const bool attack_turn = attack_node ^ ((i % 2) != 0);
@@ -5768,7 +5680,7 @@ int OslDfPn::pv_depth(Position& pos, const bool is_or_node) {
     OslDfPn::Impl::PvDepthTable table(proven, pos.gamePly());
     Move best;
     const int limit = impl_->remaining_plies(pos);
-    Optional<OslPieceNumberState> piece_numbers = OslPieceNumberState::from_position(pos);
+    std::optional<OslPieceNumberState> piece_numbers = OslPieceNumberState::from_position(pos);
     const int depth = is_or_node
         ? impl_->pv_attack(pos, table, best, limit, keys.board_key, keys.board_secondary,
             piece_numbers ? &*piece_numbers : nullptr)
