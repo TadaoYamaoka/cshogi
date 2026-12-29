@@ -4,10 +4,23 @@
 #include <array>
 #include <atomic>
 #include <climits>
+#include <deque>
 #include <fstream>
 #include <forward_list>
 #include <limits>
 #include <memory>
+#if defined(__has_include)
+#if __has_include(<memory_resource>)
+#include <memory_resource>
+#endif
+#endif
+#ifndef CSHOGI_OSL_DFPN_HAS_PMR
+#if defined(__cpp_lib_memory_resource) && !defined(__APPLE__)
+#define CSHOGI_OSL_DFPN_HAS_PMR 1
+#else
+#define CSHOGI_OSL_DFPN_HAS_PMR 0
+#endif
+#endif
 #ifndef CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL
 #if defined(__has_include)
 #if __has_include(<optional>)
@@ -434,7 +447,7 @@ namespace {
         uint8_t drop_candidate = 0;
         uint8_t liberty = 0;
         uint8_t liberty_candidate = 0;
-        uint8_t move_candidate2 = 0;
+        uint8_t move_candidate_mask = 0;
         uint8_t liberty_count = 0;
         uint8_t edge_liberty = 0;
 
@@ -843,17 +856,32 @@ namespace {
         if (!king8_info.drop_candidate) {
             return Move::moveNone();
         }
-        for (const PieceType piece_type : kStandPieceTypes) {
-            // 打ち歩詰めは除外し、桂打ちは専用の判定で調べる。
-            if (piece_type == Pawn || piece_type == Knight
-                || !pos.hand(attack_color).exists(pieceTypeToHandPiece(piece_type))) {
+        // kStandPieceTypes の順を維持し、打ち歩詰めと専用判定の桂打ちを除く。
+        static constexpr std::array<PieceType, 5> drop_types = { Gold, Lance, Silver, Bishop, Rook };
+        static const auto drop_directions = [] {
+            std::array<std::array<uint8_t, drop_types.size()>, 256> masks{};
+            for (size_t liberty = 0; liberty < masks.size(); ++liberty) {
+                for (size_t i = 0; i < drop_types.size(); ++i) {
+                    for (int dir = 0; dir < 8; ++dir) {
+                        if (immediate_can_checkmate_drop_ptype(drop_types[i], dir, static_cast<uint8_t>(liberty))) {
+                            masks[liberty][i] |= static_cast<uint8_t>(1u << dir);
+                        }
+                    }
+                }
+            }
+            return masks;
+        }();
+
+        // 逃げ道をすべて塞げる方向に絞り、長い利きの遮断は実際の盤面で確認する。
+        const auto& directions = drop_directions[king8_info.liberty];
+        for (size_t i = 0; i < drop_types.size(); ++i) {
+            const PieceType piece_type = drop_types[i];
+            unsigned bits = directions[i] & king8_info.drop_candidate;
+            if (!bits || !pos.hand(attack_color).exists(pieceTypeToHandPiece(piece_type))) {
                 continue;
             }
-            for (unsigned bits = king8_info.drop_candidate; bits; bits &= bits - 1) {
+            for (; bits; bits &= bits - 1) {
                 const int dir_index = firstOneFromLSB(bits);
-                if (!immediate_can_checkmate_drop_ptype(piece_type, dir_index, king8_info.liberty)) {
-                    continue;
-                }
                 const auto to = king8_square(target_king, dir_index, attack_color);
                 if (to && immediate_slow_drop_ok(pos, attack_color, target_king, *to, piece_type, dir_index, king8_info)) {
                     return makeDropMove(piece_type, *to);
@@ -909,26 +937,11 @@ namespace {
         std::array<Hand, ColorNum> stands{ Hand(0), Hand(0) };
     };
 
-    uint32_t osl_piece_stand_flags(const Hand& hand) {
-        // OSL PieceStand packs pieces as R,B,S,N,L,P,G and uses carry/borrow
-        // bits for dominance instead of per-piece-count comparison.
-        uint32_t flags = 0;
-        flags |= static_cast<uint32_t>(hand.numOf(HRook)) << 0;
-        flags |= static_cast<uint32_t>(hand.numOf(HBishop)) << 3;
-        flags |= static_cast<uint32_t>(hand.numOf(HSilver)) << 6;
-        flags |= static_cast<uint32_t>(hand.numOf(HKnight)) << 10;
-        flags |= static_cast<uint32_t>(hand.numOf(HLance)) << 14;
-        flags |= static_cast<uint32_t>(hand.numOf(HPawn)) << 18;
-        flags |= static_cast<uint32_t>(hand.numOf(HGold)) << 24;
-        return flags;
+    bool osl_stand_is_superior_or_equal(const Hand& lhs, const Hand& rhs) {
+        // Hand も駒種間に桁借り用のビットを持つため、OSL の並びへの変換は不要。
+        return lhs.isEqualOrSuperior(rhs);
     }
 
-    bool osl_stand_is_superior_or_equal(const Hand& lhs, const Hand& rhs) {
-        constexpr uint32_t carry_mask = 0x48822224u;
-        const uint32_t lhs_flags = osl_piece_stand_flags(lhs) | carry_mask;
-        const uint32_t rhs_flags = osl_piece_stand_flags(rhs) & ~carry_mask;
-        return ((lhs_flags - rhs_flags) & carry_mask) == carry_mask;
-    }
     OracleState oracle_state_after_move(const OracleState& oracle, const Color mover, const Move move) {
         OracleState next;
         const auto keys = board_keys_after_move(oracle.board_index, oracle.board_secondary, mover, move);
@@ -1292,7 +1305,20 @@ namespace {
 
     struct DepthLimitReached {};
 
-    class DfpnTable {
+    // 置換表と経路表は探索ごとに大量の小さいノードを確保・解放する。
+    // プールを各表に持たせ、表を破棄するまでアロケータを有効に保つ。
+    template <typename Record>
+    struct RecordTable {
+#if CSHOGI_OSL_DFPN_HAS_PMR
+        // MSVC で巨大なバケット配列まで複数個まとめて確保されるのを防ぐ。
+        std::pmr::unsynchronized_pool_resource pool{ std::pmr::pool_options{ 0, 256 } };
+        std::pmr::unordered_map<OslmateBoardKey, std::pmr::forward_list<Record>, OslmateBoardKeyHash> table_{ &pool };
+#else
+        std::unordered_map<OslmateBoardKey, std::forward_list<Record>, OslmateBoardKeyHash> table_;
+#endif
+    };
+
+    class DfpnTable : private RecordTable<DfpnRecord> {
     public:
         void reset_for_new_search(const size_t growth_limit) {
             table_.clear();
@@ -1480,13 +1506,12 @@ namespace {
         }
 
     private:
-        std::unordered_map<OslmateBoardKey, std::forward_list<DfpnRecord>, OslmateBoardKeyHash> table_;
         size_t total_size_ = 0;
         size_t growth_limit_ = std::numeric_limits<size_t>::max();
         size_t gc_threshold_ = 10;
     };
 
-    class DfpnPathTable {
+    class DfpnPathTable : private RecordTable<std::pair<Hand, PathRecord>> {
     public:
         enum class LoopToDominance {
             NoLoop,
@@ -1566,26 +1591,23 @@ namespace {
 
         size_t run_gc() {
             size_t removed = 0;
-            for (auto& entry : table_) {
-                auto& bucket = entry.second;
-                auto prev = bucket.begin();
-                while (prev != bucket.end()) {
-                    auto cur = prev;
-                    ++cur;
-                    if (cur == bucket.end()) {
-                        break;
+            for (auto it = table_.begin(); it != table_.end();) {
+                auto& bucket = it->second;
+                auto prev = bucket.before_begin();
+                for (auto cur = bucket.begin(); cur != bucket.end();) {
+                    if (path_record_precious(cur->second, gc_threshold_)) {
+                        prev = cur++;
                     }
-                    if (!path_record_precious(cur->second, gc_threshold_)) {
-                        bucket.erase_after(prev);
+                    else {
+                        cur = bucket.erase_after(prev);
                         ++removed;
-                        continue;
                     }
-                    prev = cur;
                 }
-                if (!bucket.empty()
-                    && !path_record_precious(bucket.front().second, gc_threshold_)) {
-                    bucket.pop_front();
-                    ++removed;
+                if (bucket.empty()) {
+                    it = table_.erase(it);
+                }
+                else {
+                    ++it;
                 }
             }
             total_size_ -= removed;
@@ -1612,7 +1634,6 @@ namespace {
                     && record.node_count > threshold - 10);
         }
 
-        std::unordered_map<OslmateBoardKey, std::forward_list<std::pair<Hand, PathRecord>>, OslmateBoardKeyHash> table_;
         size_t total_size_ = 0;
         size_t previous_iterations_size_ = 0;
         size_t gc_threshold_ = 10;
@@ -1797,10 +1818,17 @@ namespace {
     }
 
     Optional<Square> king8_square(const Square king, const int dir_index, const Color attack_color) {
-        return offset_square(
-            king,
-            -orient_for_attacker(attack_color, kDirFileDelta[static_cast<size_t>(dir_index)]),
-            -orient_for_attacker(attack_color, kDirRankDelta[static_cast<size_t>(dir_index)]));
+        static const auto neighbors = [] {
+            std::array<std::array<Optional<Square>, 8>, SquareNum + 1> table{};
+            for (int k = 0; k < SquareNum; ++k) {
+                for (size_t d = 0; d < kDirFileDelta.size(); ++d) {
+                    table[k][d] = offset_square(static_cast<Square>(k), -kDirFileDelta[d], -kDirRankDelta[d]);
+                }
+            }
+            return table;
+        }();
+        // 後手は方向を180度反転。盤外と片玉の SquareNum は空のまま。
+        return neighbors[king][attack_color == Black ? dir_index : 7 - dir_index];
     }
 
     Bitboard pinned_pieces_of(const Position& pos, const Color pinned_color) {
@@ -1873,7 +1901,8 @@ namespace {
             if (is_empty || is_attack_piece) {
                 info.liberty_candidate |= bit;
             }
-            if (!effect_has_at(pos, attack_color, *sq)) {
+            const Bitboard direct = effect_set_at(pos, attack_color, *sq);
+            if (!direct.isAny()) {
                 if (is_empty || is_attack_piece) {
                     info.liberty |= bit;
                     if (is_edge_square(*sq)) {
@@ -1885,7 +1914,10 @@ namespace {
             if (is_attack_piece || has_enough_defense_effect(pos, attack_color, king, *sq, pinned_defense)) {
                 continue;
             }
-            info.move_candidate2 |= bit;
+            // 移動後にも利きが残る候補を1手詰め判定と証明数の推定で共有する。駒打ちは別に判定する。
+            if (direct.popCount() >= 2 || has_additional_attack_effect_at(pos, attack_color, *sq, direct)) {
+                info.move_candidate_mask |= bit;
+            }
             if (is_empty) {
                 info.drop_candidate |= bit;
             }
@@ -1975,22 +2007,6 @@ namespace {
         return result;
     }
 
-    uint8_t move_candidate_mask_runtime(const Position& pos, const Color attack_color, const Square king, const King8RuntimeInfo& info) {
-        uint8_t mask = 0;
-        for (unsigned bits = info.move_candidate2; bits; bits &= bits - 1) {
-            const int dir = firstOneFromLSB(bits);
-            const auto sq = king8_square(king, dir, attack_color);
-            if (!sq) {
-                continue;
-            }
-            const Bitboard direct = effect_set_at(pos, attack_color, *sq);
-            if (direct.popCount() >= 2 || has_additional_attack_effect_at(pos, attack_color, *sq, direct)) {
-                mask |= static_cast<uint8_t>(1u << dir);
-            }
-        }
-        return mask;
-    }
-
     bool has_pmajor_runtime(const Position& pos, const Color attack_color, const Square king) {
         Bitboard majors = pos.bbOf(Bishop, Horse, Rook, Dragon) & pos.bbOf(attack_color);
         const Rank relative_rank = makeRank(inverseIfWhite(attack_color, king));
@@ -2046,7 +2062,7 @@ namespace {
     ProofDisproof fixed_attack_estimation_zero(const Position& pos, const Color attack_color) {
         const Square king = pos.kingSquare(oppositeColor(attack_color));
         const King8RuntimeInfo info = reset_edge_from_liberty_runtime(king8_runtime_info_at(pos, attack_color));
-        const uint8_t move_mask = move_candidate_mask_runtime(pos, attack_color, king, info);
+        const uint8_t move_mask = info.move_candidate_mask;
         int proof = liberty_after_all_drop_runtime(pos, attack_color, info);
         // 移動候補がなければ、どの推定表でも証明数はこれ以上減らない。
         if (proof >= 2 && move_mask != 0) {
@@ -3167,18 +3183,13 @@ namespace {
             return move;
         };
 
-        for (unsigned bits = king8_info.move_candidate2; bits; bits &= bits - 1) {
+        for (unsigned bits = king8_info.move_candidate_mask; bits; bits &= bits - 1) {
             const int dir_index = firstOneFromLSB(bits);
             const auto to = king8_square(target_king, dir_index, attack_color);
             if (!to) {
                 continue;
             }
             Bitboard attackers = effect_set_at(pos, attack_color, *to);
-            if (attackers.popCount() < 2
-                && !has_additional_attack_effect_at(pos, attack_color, *to, attackers)) {
-                continue;
-            }
-
             const auto visit_from = [&](const Square from, const auto& visit) -> Move {
                 const PieceType type = pieceToPieceType(pos.piece(from));
                 if (type == King || type == Empty) {
@@ -3211,7 +3222,18 @@ namespace {
             }
 
             if (current_piece_numbers) {
-                for (int num = 0; num < kOslPieceCount; ++num) {
+                // 利きのある駒だけを OSL の駒番号順に調べる。
+                static_assert(kOslPieceCount <= 64, "Piece numbers must fit in the mask");
+                uint64_t mask = 0;
+                Bitboard remaining = attackers;
+                while (remaining.isAny()) {
+                    const int num = current_piece_numbers->number_of_square(remaining.firstOneFromSQ11());
+                    if (num >= 0 && num < kOslPieceCount) {
+                        mask |= 1ull << num;
+                    }
+                }
+                for (; mask; mask &= mask - 1) {
+                    const int num = firstOneFromLSB(mask);
                     const auto* piece = current_piece_numbers->piece_of_number(num);
                     if (!piece || piece->owner != attack_color
                         || !isInSquare(piece->square) || !attackers.isSet(piece->square)) {
@@ -3369,17 +3391,18 @@ namespace {
 
             // 同じ駒の成・不成だけなら生成順を維持する。
             if (end - begin > 2 || (end - begin == 2 && first.from() != moves[begin + 1].from())) {
-                std::stable_sort(
-                    moves.begin() + static_cast<std::ptrdiff_t>(begin),
-                    moves.begin() + static_cast<std::ptrdiff_t>(end),
-                    [&](const Move lhs, const Move rhs) {
-                        const int lhs_num = current_piece_numbers->number_of_square(lhs.from());
-                        const int rhs_num = current_piece_numbers->number_of_square(rhs.from());
-                        if (lhs_num < 0 || rhs_num < 0 || lhs_num == rhs_num) {
-                            return false;
-                        }
-                        return lhs_num < rhs_num;
-                    });
+                // 同じ升への応手は少数。駒番号が等しい手は追い越さない。
+                for (size_t i = begin + 1; i < end; ++i) {
+                    const Move move = moves[i];
+                    const int number = current_piece_numbers->number_of_square(move.from());
+                    size_t j = i;
+                    while (j > begin && number >= 0
+                        && current_piece_numbers->number_of_square(moves[j - 1].from()) > number) {
+                        moves[j] = moves[j - 1];
+                        --j;
+                    }
+                    moves[j] = move;
+                }
             }
             begin = end;
         }
@@ -3744,6 +3767,10 @@ struct OslDfPn::Impl {
     static constexpr int kPvDepthLimit = -2;
     static constexpr int kPvUnresolved = -3;
 
+    // 再帰先で領域を追加しても、親が参照する応手列を無効にしない。
+    std::deque<std::vector<Move>> pv_moves;
+    std::vector<StateInfo> pv_states;
+
     struct PvDepthEntry {
         int depth = 0;
         Move best_move = Move::moveNone();
@@ -3752,46 +3779,44 @@ struct OslDfPn::Impl {
 
     class PvDepthTable {
     public:
-        explicit PvDepthTable(bool has_proof) : proven(has_proof) {}
+        PvDepthTable(bool has_proof, int ply) : root_ply(ply), proven(has_proof) {}
+        const int root_ply;
         const bool proven;
 
         void store(const Key board_index, const uint64_t board_secondary, const Hand black_stand,
             const int depth, const Move best_move) {
             const OslmateBoardKey board_key = make_oslmate_board_key(board_index, board_secondary);
-            const auto inserted = depth_table_.emplace(OslmatePositionKey{ board_key, black_stand }, PvDepthEntry{});
-            PvDepthEntry& entry = inserted.first->second;
-            entry.depth = depth;
-            entry.best_move = best_move;
-            auto& index = depth_index_[board_key];
-            if (inserted.second) {
-                entry.black_stand = black_stand;
-                index.push_front(&entry);
-                return;
-            }
-            // 優越関係の判定では、同じ盤面のうち最後に更新した持ち駒から調べる。
-            auto prev = index.before_begin();
-            for (auto it = index.begin(); it != index.end(); ++it) {
-                if (*it == &entry) {
-                    if (it != index.begin()) {
-                        index.splice_after(index.before_begin(), index, prev);
+            // 完全一致と優越関係の検索で同じリストを使い、最後に更新した持ち駒を先頭に保つ。
+            auto& entries = depth_index_[board_key];
+            auto prev = entries.before_begin();
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
+                if (it->black_stand == black_stand) {
+                    it->depth = depth;
+                    it->best_move = best_move;
+                    if (it != entries.begin()) {
+                        entries.splice_after(entries.before_begin(), entries, prev);
                     }
                     return;
                 }
                 prev = it;
             }
-            assert(false && "Missing PV depth index entry");
+            entries.push_front({ depth, best_move, black_stand });
         }
 
         bool find(const Key board_index, const uint64_t board_secondary, const Hand black_stand,
             const int64_t remaining, int& depth, Move& best_move) const {
-            const auto it = depth_table_.find({ make_oslmate_board_key(board_index, board_secondary), black_stand });
-            if (it == depth_table_.end()) {
+            const auto it = depth_index_.find(make_oslmate_board_key(board_index, board_secondary));
+            if (it == depth_index_.end()) {
                 return false;
             }
-            const auto& entry = it->second;
-            depth = entry.depth <= remaining ? entry.depth : kPvDepthLimit;
-            best_move = depth < 0 ? Move::moveNone() : entry.best_move;
-            return true;
+            for (const PvDepthEntry& entry : it->second) {
+                if (entry.black_stand == black_stand) {
+                    depth = entry.depth <= remaining ? entry.depth : kPvDepthLimit;
+                    best_move = depth < 0 ? Move::moveNone() : entry.best_move;
+                    return true;
+                }
+            }
+            return false;
         }
 
         bool expect_more_depth(const Color attack_color, const Key board_index, const uint64_t board_secondary, const Hand black_stand,
@@ -3801,27 +3826,27 @@ struct OslDfPn::Impl {
                 return true;
             }
 
-            for (const PvDepthEntry* entry : index_it->second) {
+            for (const PvDepthEntry& entry : index_it->second) {
                 if (attack_color == Black) {
-                    if (osl_stand_is_superior_or_equal(entry->black_stand, black_stand)) {
-                        if (entry->depth >= depth) {
+                    if (osl_stand_is_superior_or_equal(entry.black_stand, black_stand)) {
+                        if (entry.depth >= depth) {
                             return true;
                         }
                     }
-                    else if (osl_stand_is_superior_or_equal(black_stand, entry->black_stand)) {
-                        if (entry->depth < depth) {
+                    else if (osl_stand_is_superior_or_equal(black_stand, entry.black_stand)) {
+                        if (entry.depth < depth) {
                             return false;
                         }
                     }
                 }
                 else {
-                    if (osl_stand_is_superior_or_equal(entry->black_stand, black_stand)) {
-                        if (entry->depth < depth) {
+                    if (osl_stand_is_superior_or_equal(entry.black_stand, black_stand)) {
+                        if (entry.depth < depth) {
                             return false;
                         }
                     }
-                    else if (osl_stand_is_superior_or_equal(black_stand, entry->black_stand)) {
-                        if (entry->depth >= depth) {
+                    else if (osl_stand_is_superior_or_equal(black_stand, entry.black_stand)) {
+                        if (entry.depth >= depth) {
                             return true;
                         }
                     }
@@ -3831,18 +3856,13 @@ struct OslDfPn::Impl {
         }
 
     private:
-        struct PositionKeyHash {
-            size_t operator()(const OslmatePositionKey& key) const {
-                const uint64_t hand = static_cast<uint64_t>(key.black_stand.value());
-                const size_t board_hash = OslmateBoardKeyHash{}(key.board_key);
-                return static_cast<size_t>(
-                    board_hash
-                    ^ (hand + 0x9e3779b97f4a7c15ull + (board_hash << 6) + (board_hash >> 2)));
-            }
-        };
-
-        std::unordered_map<OslmatePositionKey, PvDepthEntry, PositionKeyHash> depth_table_;
-        std::unordered_map<OslmateBoardKey, std::forward_list<const PvDepthEntry*>, OslmateBoardKeyHash> depth_index_;
+#if CSHOGI_OSL_DFPN_HAS_PMR
+        // PV の復元中は削除しないため、終了時に一括で解放する。
+        std::pmr::monotonic_buffer_resource pool_;
+        std::pmr::unordered_map<OslmateBoardKey, std::pmr::forward_list<PvDepthEntry>, OslmateBoardKeyHash> depth_index_{ &pool_ };
+#else
+        std::unordered_map<OslmateBoardKey, std::forward_list<PvDepthEntry>, OslmateBoardKeyHash> depth_index_;
+#endif
     };
 
     struct SearchContext {
@@ -3867,6 +3887,10 @@ struct OslDfPn::Impl {
         std::vector<ActiveNode> active_nodes;
         std::vector<std::vector<Move>> move_scratch;
         std::vector<std::vector<ChildState>> child_scratch;
+#if CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL
+        // 子の探索で拡張しても親の CheckInfo を参照できるようにする。
+        std::deque<std::optional<CheckInfo>> escape_checks;
+#endif
         // ノード上限を超えて応手を展開することがあるため、上限(uint32_t)付近でも溢れないよう64ビットで数える
         uint64_t node_count = 0;
         uint32_t node_limit;
@@ -3897,6 +3921,17 @@ struct OslDfPn::Impl {
             board_index_history.push_back(keys.board_key);
             board_secondary_history.push_back(keys.board_secondary);
             stand_history.push_back(stand_pair(pos));
+        }
+
+        // 子局面の履歴は各スコープの終了時に戻る。深さごとの作業領域は次の反復でも使う。
+        void restart(const Position& pos, const uint32_t limit) {
+            assert(move_history.empty() && path_records.empty() && active_nodes.empty());
+            assert(piece_number_undos.empty() && path_encodings.size() == 1);
+            assert(board_index_history.size() == 1 && board_secondary_history.size() == 1 && stand_history.size() == 1);
+            piece_numbers = OslPieceNumberState::from_position(pos);
+            returned_path_record = nullptr;
+            node_count = 0;
+            node_limit = limit;
         }
 
         std::vector<Move>& moves_for_current_depth() {
@@ -4019,7 +4054,7 @@ struct OslDfPn::Impl {
         std::vector<ChildState>& prepare_children() {
             auto& node = ctx.active_nodes.back();
             auto& children = ctx.children_for_current_depth();
-            children.clear();
+            // 各手の reset_for_move と、未解決手の probe_child で必要なフィールドを上書きする。
             children.resize(node.moves.size());
             node.children = &children;
             return children;
@@ -4126,11 +4161,24 @@ struct OslDfPn::Impl {
         copy_record_to_child(child, table.probe(keys, child.stands, ctx.attack_color, draw_ply - pos.gamePly() - 1));
     }
 
-    static bool try_fixed_escape(Position& pos, SearchContext& ctx, ChildState& child) {
+    static bool try_fixed_escape(Position& pos, SearchContext& ctx, ChildState& child, const CheckInfo*& ci) {
+#if CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL
+        if (!ci) {
+            const size_t depth = ctx.move_history.size() / 2;
+            if (ctx.escape_checks.size() <= depth) {
+                ctx.escape_checks.resize(depth + 1);
+            }
+            ci = &ctx.escape_checks[depth].emplace(pos);
+        }
+#endif
         OslPieceNumberState::Undo undo;
         const bool applied = ctx.piece_numbers && ctx.piece_numbers->apply_move(child.move, &undo);
         StateInfo st;
+#if CSHOGI_OSL_DFPN_HAS_STD_OPTIONAL
+        pos.doMove(child.move, st, *ci, pos.moveGivesCheck(child.move, *ci));
+#else
         pos.doMove(child.move, st);
+#endif
         assert(make_oslmate_board_key(child.board_index, child.board_secondary) == make_oslmate_board_key(pos));
         child.pdp = fixed_escape_by_move_zero(pos, ctx.attack_color, child.best_reply, child.proof_pieces,
             applied ? &*ctx.piece_numbers : nullptr);
@@ -4639,6 +4687,7 @@ ProofDisproof OslDfPn::Impl::defense(Position& pos, SearchContext& ctx, Threshol
     }
     ActiveNodeScope active_node(ctx, exact_record, moves, threshold.proof);
     auto& children = active_node.prepare_children();
+    const CheckInfo* escape_ci = nullptr;
     uint32_t sum_frontier_disproof = 0;
     uint32_t frontier_count = 0;
     for (size_t i = 0; i < moves.size(); ++i) {
@@ -4654,7 +4703,7 @@ ProofDisproof OslDfPn::Impl::defense(Position& pos, SearchContext& ctx, Threshol
         // 応手後の1手詰めは、詰ます手が手数の上限内の場合だけ調べる
         if (child.pdp == ProofDisproof::Unknown()
             && static_cast<int64_t>(pos.gamePly()) + 1 < ctx.max_game_ply) {
-            if (try_fixed_escape(pos, ctx, child)) {
+            if (try_fixed_escape(pos, ctx, child, escape_ci)) {
                 ++child.node_count;
                 set_checkmate_child_in_defense(exact_record, child, i);
             }
@@ -5094,6 +5143,7 @@ void OslDfPn::Impl::proof_oracle_defense(Position& pos, const OracleState& oracl
 
     ActiveNodeScope active_node(ctx, exact_record, moves);
     auto& children = active_node.prepare_children();
+    const CheckInfo* escape_ci = nullptr;
     for (size_t i = 0; i < moves.size(); ++i) {
         ChildState& child = children[i];
         child.reset_for_move(moves[i]);
@@ -5105,7 +5155,7 @@ void OslDfPn::Impl::proof_oracle_defense(Position& pos, const OracleState& oracl
         if (child.pdp.isCheckmateSuccess()
             || (exact_record.node_count == 0 && child.node_count == 0
                 && static_cast<int64_t>(pos.gamePly()) + 1 < ctx.max_game_ply
-                && try_fixed_escape(pos, ctx, child))) {
+                && try_fixed_escape(pos, ctx, child, escape_ci))) {
             set_checkmate_child_in_defense(exact_record, child, i);
             continue;
         }
@@ -5379,7 +5429,11 @@ int OslDfPn::Impl::pv_defense(Position& pos, PvDepthTable& pv_table, Move& best_
         return recorded;
     }
     pv_table.store(board_index, board_secondary, pos.hand(Black), -1, Move::moveNone());
-    std::vector<Move> moves;
+    const size_t depth_index = static_cast<size_t>(pos.gamePly() - pv_table.root_ply) / 2;
+    if (pv_moves.size() <= depth_index) {
+        pv_moves.resize(depth_index + 1);
+    }
+    auto& moves = pv_moves[depth_index];
     generate_escape_moves(pos, moves, true, SquareNum, piece_numbers);
     if (moves.empty()) {
         pv_table.store(board_index, board_secondary, pos.hand(Black), 0, Move::moveNone());
@@ -5445,9 +5499,9 @@ void OslDfPn::Impl::retrieve_pv(Position& pos, OslmateBoardKey keys, const bool 
     if (limit == 0) {
         return;
     }
-    PvDepthTable pv_table(proven);
-    std::vector<StateInfo> states;
-    states.reserve(static_cast<size_t>(limit));
+    PvDepthTable pv_table(proven, pos.gamePly());
+    pv_states.clear();
+    pv_states.reserve(static_cast<size_t>(limit));
 
     Optional<OslPieceNumberState> piece_numbers = OslPieceNumberState::from_position(pos);
     for (int i = 0; i < limit; ++i) {
@@ -5471,8 +5525,8 @@ void OslDfPn::Impl::retrieve_pv(Position& pos, OslmateBoardKey keys, const bool 
         if (piece_numbers && !piece_numbers->apply_move(next)) {
             piece_numbers.reset();
         }
-        states.emplace_back();
-        pos.doMove(next, states.back());
+        pv_states.emplace_back();
+        pos.doMove(next, pv_states.back());
         assert(keys == make_oslmate_board_key(pos));
     }
 
@@ -5487,7 +5541,7 @@ void OslDfPn::Impl::retrieve_pv(Position& pos, OslmateBoardKey keys, const bool 
 }
 
 OslDfPn::OslDfPn() : impl_(std::make_unique<Impl>()) {
-    reset_search_state();
+    reset_search_state(impl_->hash_growth_limit);
 }
 
 OslDfPn::OslDfPn(const OslDfPn& dfpn) : impl_(std::make_unique<Impl>()) {
@@ -5514,8 +5568,7 @@ void OslDfPn::reset_config_from(const OslDfPn& other) {
     set_maxdepth(other.impl_->max_depth);
     set_max_search_node(other.impl_->max_search_node);
     impl_->draw_ply = other.impl_->draw_ply;
-    impl_->hash_growth_limit = other.impl_->hash_growth_limit;
-    reset_search_state();
+    reset_search_state(other.impl_->hash_growth_limit);
 }
 
 static OslDfPn::Result to_dfpn_result(const ProofDisproof& pdp) {
@@ -5528,7 +5581,16 @@ static OslDfPn::Result to_dfpn_result(const ProofDisproof& pdp) {
     return OslDfPn::Unknown;
 }
 
-void OslDfPn::reset_search_state() {
+void OslDfPn::reset_search_state(const size_t hash_growth_limit) {
+    // clear() ではプールに領域が残るため、ハッシュ縮小時だけ表とプールを作り直す。
+    if (hash_growth_limit < impl_->hash_growth_limit) {
+        auto fresh = std::make_unique<Impl>();
+        fresh->max_depth = impl_->max_depth;
+        fresh->max_search_node = impl_->max_search_node;
+        fresh->draw_ply = impl_->draw_ply;
+        impl_ = std::move(fresh);
+    }
+    impl_->hash_growth_limit = hash_growth_limit;
     impl_->stop.store(false, std::memory_order_relaxed);
     impl_->has_search = false;
     impl_->root_proof.reset();
@@ -5546,7 +5608,7 @@ static bool has_defender_king(const Position& pos, const bool is_or_node) {
 }
 
 bool OslDfPn::begin_search(const Position& pos, const bool is_or_node) {
-    reset_search_state();
+    reset_search_state(impl_->hash_growth_limit);
     impl_->root_attack_color = is_or_node ? pos.turn() : oppositeColor(pos.turn());
     impl_->has_search = true;
     return has_defender_king(pos, is_or_node) && impl_->max_search_node != 0;
@@ -5561,8 +5623,8 @@ bool OslDfPn::dfpn(Position& pos) {
 
     uint32_t limit = std::min(kRootSearchInitialNodeLimit, impl_->max_search_node);
 
+    Impl::SearchContext ctx(*impl_, pos, limit);
     while (true) {
-        Impl::SearchContext ctx(*impl_, pos, limit);
         DfpnRecord root(pos);
         try {
             result = impl_->attack(pos, ctx, { kRootProofTolerance, kRootDisproofTolerance }, &root);
@@ -5586,8 +5648,9 @@ bool OslDfPn::dfpn(Position& pos) {
         if (result.isFinal() || limit >= impl_->max_search_node) {
             break;
         }
-        impl_->path_table.clear();
         limit = next_root_search_limit(limit, impl_->max_search_node);
+        ctx.restart(pos, limit);
+        impl_->path_table.clear();
     }
     result_ = to_dfpn_result(result);
     return result.isCheckmateSuccess();
@@ -5702,7 +5765,7 @@ int OslDfPn::pv_depth(Position& pos, const bool is_or_node) {
         }
         return pos.inCheck() && MoveList<LegalAll>(pos).size() == 0 ? 0 : -1;
     }
-    OslDfPn::Impl::PvDepthTable table(proven);
+    OslDfPn::Impl::PvDepthTable table(proven, pos.gamePly());
     Move best;
     const int limit = impl_->remaining_plies(pos);
     Optional<OslPieceNumberState> piece_numbers = OslPieceNumberState::from_position(pos);
@@ -5728,7 +5791,6 @@ void OslDfPn::set_max_search_node(const uint32_t max_search_node) {
 }
 
 void OslDfPn::set_hash(const uint64_t hashMB) {
-    impl_->hash_growth_limit = Impl::growth_limit_from_hash(hashMB);
-    reset_search_state();
+    reset_search_state(Impl::growth_limit_from_hash(hashMB));
 }
 

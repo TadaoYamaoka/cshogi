@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -103,7 +104,7 @@ private:
     std::unique_ptr<Impl> impl_;
     Result result_ = Unknown;
 
-    void reset_search_state();
+    void reset_search_state(std::size_t hash_growth_limit);
     bool begin_search(const Position& pos, bool is_or_node);
     void reset_config_from(const OslDfPn& other);
 };
