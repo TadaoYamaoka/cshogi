@@ -14,7 +14,7 @@
 // 入力特徴量のための定数(dlshogi互換)
 constexpr int PIECETYPE_NUM = 14; // 駒の種類
 constexpr int MAX_ATTACK_NUM = 3; // 利き数の最大値
-constexpr u32 MAX_FEATURES1_NUM = PIECETYPE_NUM/*駒の配置*/ + PIECETYPE_NUM/*駒の利き*/ + MAX_ATTACK_NUM/*利き数*/;
+constexpr int MAX_FEATURES1_NUM = PIECETYPE_NUM/*駒の配置*/ + PIECETYPE_NUM/*駒の利き*/ + MAX_ATTACK_NUM/*利き数*/;
 
 constexpr int MAX_HPAWN_NUM = 8; // 歩の持ち駒の上限
 constexpr int MAX_HLANCE_NUM = 4;
@@ -23,18 +23,9 @@ constexpr int MAX_HSILVER_NUM = 4;
 constexpr int MAX_HGOLD_NUM = 4;
 constexpr int MAX_HBISHOP_NUM = 2;
 constexpr int MAX_HROOK_NUM = 2;
-constexpr u32 MAX_PIECES_IN_HAND[] = {
-    MAX_HPAWN_NUM, // PAWN
-    MAX_HLANCE_NUM, // LANCE
-    MAX_HKNIGHT_NUM, // KNIGHT
-    MAX_HSILVER_NUM, // SILVER
-    MAX_HGOLD_NUM, // GOLD
-    MAX_HBISHOP_NUM, // BISHOP
-    MAX_HROOK_NUM, // ROOK
-};
-constexpr u32 MAX_PIECES_IN_HAND_SUM = MAX_HPAWN_NUM + MAX_HLANCE_NUM + MAX_HKNIGHT_NUM + MAX_HSILVER_NUM + MAX_HGOLD_NUM + MAX_HBISHOP_NUM + MAX_HROOK_NUM;
-constexpr u32 MAX_FEATURES2_HAND_NUM = (int)ColorNum * MAX_PIECES_IN_HAND_SUM;
-constexpr u32 MAX_FEATURES2_NUM = MAX_FEATURES2_HAND_NUM + 1/*王手*/;
+constexpr int MAX_PIECES_IN_HAND_SUM = MAX_HPAWN_NUM + MAX_HLANCE_NUM + MAX_HKNIGHT_NUM + MAX_HSILVER_NUM + MAX_HGOLD_NUM + MAX_HBISHOP_NUM + MAX_HROOK_NUM;
+constexpr int MAX_FEATURES2_HAND_NUM = (int)ColorNum * MAX_PIECES_IN_HAND_SUM;
+constexpr int MAX_FEATURES2_NUM = MAX_FEATURES2_HAND_NUM + 1/*王手*/;
 
 // 移動の定数
 enum MOVE_DIRECTION {
@@ -44,9 +35,9 @@ enum MOVE_DIRECTION {
 };
 
 // 入玉特徴量
-constexpr u32 MAX_NYUGYOKU_OPP_FIELD = 10; // 敵陣三段目以内の駒(10枚までの残り枚数)
-constexpr u32 MAX_NYUGYOKU_SCORE = 20; // 点数(先手28点、後手27点までの残り枚数)
-constexpr u32 MAX_FEATURES2_NYUGYOKU_NUM = 1/*入玉*/ + MAX_NYUGYOKU_OPP_FIELD + MAX_NYUGYOKU_SCORE;
+constexpr int MAX_NYUGYOKU_OPP_FIELD = 10; // 敵陣三段目以内の駒(10枚までの残り枚数)
+constexpr int MAX_NYUGYOKU_SCORE = 20; // 点数(先手28点、後手27点までの残り点数)
+constexpr int MAX_FEATURES2_NYUGYOKU_NUM = 1/*入玉*/ + MAX_NYUGYOKU_OPP_FIELD + MAX_NYUGYOKU_SCORE;
 bool use_nyugyoku_features = false;
 void __dlshogi_use_nyugyoku_features(bool use) {
     use_nyugyoku_features = use;
@@ -347,13 +338,12 @@ public:
     // 駒の利き、王手情報を含む特徴量(dlshogi互換)
     void _dlshogi_make_input_features(char* mem1, char* mem2) const {
         typedef float features1_t[ColorNum][MAX_FEATURES1_NUM][SquareNum];
-        typedef float features2_t[MAX_FEATURES2_NUM][SquareNum];
         features1_t* const features1 = reinterpret_cast<features1_t* const>(mem1);
-        features2_t* const features2 = reinterpret_cast<features2_t* const>(mem2);
+        float(* const features2)[SquareNum] = reinterpret_cast<float(*)[SquareNum]>(mem2);
         float(* const features2_hand)[ColorNum][MAX_PIECES_IN_HAND_SUM][SquareNum] = reinterpret_cast<float(* const)[ColorNum][MAX_PIECES_IN_HAND_SUM][SquareNum]>(mem2);
 
         std::fill_n((float*)features1, sizeof(features1_t) / sizeof(float), 0);
-        std::fill_n((float*)features2, sizeof(features2_t) / sizeof(float), 0);
+        std::fill_n(reinterpret_cast<float*>(mem2), __dlshogi_get_features2_num() * SquareNum, 0);
 
         const Bitboard occupied_bb = pos.occupiedBB();
 
@@ -430,7 +420,7 @@ public:
                 // 玉が敵陣三段目以内に入っている
                 int kingCount = 0;
                 if (pos.bbOf(King, c).andIsAny(opponentsField)) {
-                    std::fill_n((*features2)[MAX_FEATURES2_HAND_NUM + 1 + (int)c2 * MAX_FEATURES2_NYUGYOKU_NUM], SquareNum, 1);
+                    std::fill_n(features2[MAX_FEATURES2_HAND_NUM + 1 + (int)c2 * MAX_FEATURES2_NYUGYOKU_NUM], SquareNum, 1);
                     kingCount = 1;
                 }
 
@@ -438,10 +428,10 @@ public:
                 const int ownPiecesCount = (pos.bbOf(c) & opponentsField).popCount() - kingCount;
                 const int restOppFieldNum = 10 - ownPiecesCount;
                 if (restOppFieldNum < MAX_NYUGYOKU_OPP_FIELD) {
-                    std::fill_n((*features2)[MAX_FEATURES2_HAND_NUM + 1 + (int)c2 * MAX_FEATURES2_NYUGYOKU_NUM + 1 + std::max(0, restOppFieldNum)], SquareNum, 1);
+                    std::fill_n(features2[MAX_FEATURES2_HAND_NUM + 1 + (int)c2 * MAX_FEATURES2_NYUGYOKU_NUM + 1 + std::max(0, restOppFieldNum)], SquareNum, 1);
                 }
 
-                // 点数(先手28点、後手27点までの残り枚数)
+                // 点数(先手28点、後手27点までの残り点数)
                 const int ownBigPiecesCount = (pos.bbOf(Rook, Dragon, Bishop, Horse) & opponentsField & pos.bbOf(c)).popCount();
                 const int ownSmallPiecesCount = ownPiecesCount - ownBigPiecesCount;
                 const int val = ownSmallPiecesCount
@@ -450,14 +440,14 @@ public:
                     + (ownBigPiecesCount + numHBishop + numHRook) * 5;
                 const int restPoint = (c == Black ? 28 : 27) - val;
                 if (restPoint < MAX_NYUGYOKU_SCORE) {
-                    std::fill_n((*features2)[MAX_FEATURES2_HAND_NUM + 1 + (int)c2 * MAX_FEATURES2_NYUGYOKU_NUM + 1 + MAX_NYUGYOKU_OPP_FIELD + std::max(0, restPoint)], SquareNum, 1);
+                    std::fill_n(features2[MAX_FEATURES2_HAND_NUM + 1 + (int)c2 * MAX_FEATURES2_NYUGYOKU_NUM + 1 + MAX_NYUGYOKU_OPP_FIELD + std::max(0, restPoint)], SquareNum, 1);
                 }
             }
         }
 
         // is check
         if (pos.inCheck()) {
-            std::fill_n((*features2)[MAX_FEATURES2_HAND_NUM], SquareNum, 1);
+            std::fill_n(features2[MAX_FEATURES2_HAND_NUM], SquareNum, 1);
         }
     }
 
